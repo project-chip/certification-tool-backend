@@ -337,3 +337,54 @@ async def test_rescan_keeps_previous_collections_on_import_error(
             await test_script_manager.rescan()
 
         assert test_script_manager.test_collections == previous_collections
+
+
+@pytest.mark.asyncio
+async def test_rescan_refreshes_custom_yaml_collection(
+    restore_test_collections: None,
+) -> None:
+    """Side-loaded custom YAML tests are re-read by rescan(), before discovery."""
+    calls: list[str] = []
+
+    with patch(
+        "test_collections.matter.sdk_tests.support.python_testing."
+        "initialize_python_tests",
+        new_callable=AsyncMock,
+    ), patch(
+        "test_collections.matter.sdk_tests.support.yaml_tests."
+        "refresh_custom_yaml_collection",
+        side_effect=lambda: calls.append("yaml"),
+    ) as mock_refresh, patch.object(
+        test_script_manager,
+        "_discover_test_collections",
+        side_effect=lambda: calls.append("discover") or {},
+    ):
+        await test_script_manager.rescan()
+
+    mock_refresh.assert_called_once()
+    assert calls == ["yaml", "discover"]
+
+
+@pytest.mark.asyncio
+async def test_rescan_restores_custom_yaml_collection_on_failure(
+    restore_test_collections: None,
+) -> None:
+    previous_yaml_collection = MagicMock()
+
+    with patch(
+        "test_collections.matter.sdk_tests.support.python_testing."
+        "initialize_python_tests",
+        new_callable=AsyncMock,
+        side_effect=RuntimeError("side-loaded script is invalid"),
+    ), patch(
+        "test_collections.matter.sdk_tests.support.yaml_tests."
+        "refresh_custom_yaml_collection",
+        return_value=previous_yaml_collection,
+    ), patch(
+        "test_collections.matter.sdk_tests.support.yaml_tests."
+        "set_custom_collection"
+    ) as mock_set:
+        with pytest.raises(RuntimeError, match="side-loaded script is invalid"):
+            await test_script_manager.rescan()
+
+    mock_set.assert_called_once_with(previous_yaml_collection)
