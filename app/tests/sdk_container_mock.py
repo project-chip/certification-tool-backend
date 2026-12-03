@@ -23,6 +23,8 @@ from unittest.mock import AsyncMock, Mock
 DOCKER_LOGS_PATH = "/logs"
 DOCKER_PAA_CERTS_PATH = "/paa-root-certs"
 LOCAL_LOGS_PATH = Path("/var/tmp")
+EXCHANGE_PATH = Path("/var/th-exchange")
+EXCHANGE_ENV_VAR = "TH_EXCHANGE_DIR"
 LOCAL_PAA_CERTS_PATH = Path("/var/paa-root-certs")
 LOCAL_CREDENTIALS_DEVELOPMENT_PATH = Path("/var/credentials/development")
 DOCKER_CREDENTIALS_DEVELOPMENT_PATH = "/credentials/development"
