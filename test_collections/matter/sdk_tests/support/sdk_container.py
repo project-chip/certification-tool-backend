@@ -40,6 +40,13 @@ from .wifi_container import WIFI_FIXTURE_ROOT
 LOCAL_LOGS_PATH = Path("/var/tmp")
 DOCKER_LOGS_PATH = "/logs"
 
+# Exchange folder: persistent place to pass files in (in/) and out (out/) of tests.
+# Mounted at the same absolute path on the host, in the backend and in the SDK
+# container, so there is nothing to translate. Never cleaned up by the TH.
+EXCHANGE_PATH = Path("/var/th-exchange")
+EXCHANGE_ENV_VAR = "TH_EXCHANGE_DIR"
+EXCHANGE_SUBDIRS = ("in", "out")
+
 # PAA Cert mount
 LOCAL_PAA_CERTS_PATH = Path("/var/paa-root-certs")
 DOCKER_PAA_CERTS_PATH = "/paa-root-certs"
@@ -173,12 +180,41 @@ class SDKContainer(metaclass=Singleton):
         else:
             return container_manager.is_running(self.__container)
 
+    def __ensure_exchange_dirs(self) -> None:
+        """Best-effort creation of the in/ and out/ folders of the exchange folder.
+
+        The backend sees the exchange folder at the same path as the host, so it can
+        create the subfolders tests write to. Only done when the folder already
+        exists (never creates the root), and never blocks the container start.
+        """
+        if not EXCHANGE_PATH.is_dir():
+            self.logger.warning(
+                f"Exchange folder {EXCHANGE_PATH} not found; run"
+                " scripts/setup-exchange-folder.sh on the TH host and restart the TH"
+                " to pass files in/out of the tests."
+            )
+            return
+        for subdir in EXCHANGE_SUBDIRS:
+            try:
+                (EXCHANGE_PATH / subdir).mkdir(exist_ok=True)
+                # Container runs as root: keep the TH user able to manage the files.
+                (EXCHANGE_PATH / subdir).chmod(0o777)
+            except OSError as error:
+                self.logger.warning(
+                    f"Could not prepare {EXCHANGE_PATH / subdir}: {error}"
+                )
+
     @staticmethod
     def __optional_volumes(apps_dir: Optional[str] = None) -> Dict[Any, Any]:
         # Only mount paths that exist on the host, so hosts without them
         # (no Wi-Fi hardware, Docker Desktop for Mac, rootless Docker) can
         # still start the SDK container.
         volumes: Dict[Any, Any] = {}
+
+        # The backend only sees this folder when start.sh mounted it into it (same
+        # path as on the host), so seeing it here means the host has it too.
+        if EXCHANGE_PATH.is_dir():
+            volumes[EXCHANGE_PATH] = {"bind": str(EXCHANGE_PATH), "mode": "rw"}
 
         if LOCAL_WPA_SUPPLICANT_PATH.is_dir():
             volumes[LOCAL_WPA_SUPPLICANT_PATH] = {
@@ -215,6 +251,8 @@ class SDKContainer(metaclass=Singleton):
         # Ensure there's no existing container running using the same name.
         self.__destroy_existing_container(enable_container_logs)
 
+        self.__ensure_exchange_dirs()
+
         run_parameters = {
             **self.run_parameters,
             "volumes": {
@@ -222,6 +260,9 @@ class SDKContainer(metaclass=Singleton):
                 **self.__optional_volumes(apps_dir),
             },
         }
+        if EXCHANGE_PATH.is_dir():
+            # Lets tests detect they run inside the TH and where to put their files.
+            run_parameters["environment"] = {EXCHANGE_ENV_VAR: str(EXCHANGE_PATH)}
 
         # Async return when the container is running
         self.__container = await container_manager.create_container(
