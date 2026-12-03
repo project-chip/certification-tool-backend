@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import sys
 from typing import Optional
 
 from app.test_engine.models.test_declarations import TestCollectionDeclaration
@@ -24,3 +25,29 @@ from .sdk_yaml_tests import custom_yaml_test_collection, sdk_yaml_test_collectio
 sdk_collection: TestCollectionDeclaration = sdk_yaml_test_collection()
 
 custom_collection: Optional[TestCollectionDeclaration] = custom_yaml_test_collection()
+
+
+def set_custom_collection(collection: Optional[TestCollectionDeclaration]) -> None:
+    """Publish the custom YAML collection where test collection discovery looks.
+
+    Discovery reads module-level declarations, so both this module and the
+    test_collections.matter module (which imported the object at start-up) are
+    updated. None removes the collection.
+    """
+    global custom_collection
+    custom_collection = collection
+
+    matter_module = sys.modules.get("test_collections.matter")
+    if matter_module is not None:
+        setattr(matter_module, "custom_collection", collection)
+
+
+def refresh_custom_yaml_collection() -> Optional[TestCollectionDeclaration]:
+    """Re-read the custom YAML folder and publish the result.
+
+    Returns the collection that was published before, so a caller can restore it
+    with set_custom_collection() if a later step fails.
+    """
+    previous = custom_collection
+    set_custom_collection(custom_yaml_test_collection())
+    return previous
