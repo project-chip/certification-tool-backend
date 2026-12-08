@@ -37,6 +37,11 @@ class TestCase(TestObservable):
 
     metadata: TestMetadata
 
+    # True for tests whose test_parameters are forwarded to the SDK test runner as
+    # '--<name> <value>' options (Python tests). For other tests (e.g. YAML) the
+    # parameters are config overrides declared by the test itself.
+    uses_sdk_runner_options: bool = False
+
     # TODO(#490): Need to be refactored to support real PIXIT format
     # Default test parameters are declared as class variables,
     # instance property will return runtime test_parameters.

@@ -124,6 +124,8 @@ class PythonTestCase(TestCase, UserPromptSupport):
     in all instances of such subclass.
     """
 
+    uses_sdk_runner_options = True
+
     sdk_container: SDKContainer = SDKContainer(logger)
     python_test: PythonTest
     python_test_version: str

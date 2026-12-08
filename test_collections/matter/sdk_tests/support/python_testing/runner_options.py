@@ -100,16 +100,16 @@ def _is_accepted_by_runner(name: str, runner_options: set[str]) -> bool:
 
 
 def _find_invalid_test_parameters(
-    test_parameters: dict, runner_options: set[str]
+    test_parameters: dict, runner_options: set[str], declared: frozenset[str]
 ) -> list[str]:
     """One message per test parameter the runner would not accept.
 
     Mirrors argparse: an exact option name is always accepted, otherwise the name must
-    be an abbreviation of exactly one long option.
+    be an abbreviation of exactly one long option. Names in `declared` are accepted too.
     """
     problems = []
     for name in test_parameters:
-        if not name or _is_accepted_by_runner(name, runner_options):
+        if not name or name in declared or _is_accepted_by_runner(name, runner_options):
             continue
         close = difflib.get_close_matches(
             name.replace("_", "-"), runner_options, n=1, cutoff=_SUGGESTION_CUTOFF
@@ -121,12 +121,19 @@ def _find_invalid_test_parameters(
 
 
 def describe_invalid_test_parameters(
-    test_parameters: dict | None, runner_options: set[str]
+    test_parameters: dict | None,
+    runner_options: set[str],
+    declared: frozenset[str] = frozenset(),
 ) -> str | None:
-    """Error message for test parameters the runner would reject, None if all are ok."""
+    """Error message for test parameters the runner would reject, None if all are ok.
+
+    `declared` are parameter names that selected tests declare themselves (e.g. YAML
+    config variables). They are config overrides, not runner options, so they are
+    never reported.
+    """
     if not test_parameters:
         return None
-    problems = _find_invalid_test_parameters(test_parameters, runner_options)
+    problems = _find_invalid_test_parameters(test_parameters, runner_options, declared)
     if not problems:
         return None
     # One parameter per line: this ends up in a terminal (th-cli) as well as in logs.

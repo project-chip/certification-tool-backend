@@ -15,7 +15,7 @@
 #
 import logging
 import sys
-from typing import Type
+from typing import Iterable, Type
 
 from sqlalchemy.orm import Session
 
@@ -182,6 +182,40 @@ class TestScriptManager(object, metaclass=Singleton):
             result.extend(test_suites)
 
         return result
+
+    def test_case_classes_for_selection(
+        self, selected_tests: TestSelection
+    ) -> list[Type[TestCase]]:
+        """Test case classes of the selected tests. Unknown ids are skipped: they are
+        reported when the test run is created or loaded."""
+        return self.__test_case_classes(
+            (collection_id, suite_id, case_id)
+            for collection_id, suites in selected_tests.items()
+            for suite_id, cases in suites.items()
+            for case_id in cases
+        )
+
+    def test_case_classes_for_execution(
+        self, test_run_execution: TestRunExecution
+    ) -> list[Type[TestCase]]:
+        """Test case classes of the tests in an existing test run execution."""
+        return self.__test_case_classes(
+            (suite.collection_id, suite.public_id, case.public_id)
+            for suite in test_run_execution.test_suite_executions
+            for case in suite.test_case_executions
+        )
+
+    def __test_case_classes(
+        self, ids: Iterable[tuple[str, str, str]]
+    ) -> list[Type[TestCase]]:
+        classes: list[Type[TestCase]] = []
+        for collection_id, suite_id, case_id in ids:
+            collection = self.test_collections.get(collection_id)
+            suite = collection.test_suites.get(suite_id) if collection else None
+            case = suite.test_cases.get(case_id) if suite else None
+            if case is not None and case.class_ref not in classes:
+                classes.append(case.class_ref)
+        return classes
 
     def __pending_test_suites_for_test_collection(
         self,

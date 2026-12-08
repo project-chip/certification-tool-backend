@@ -203,3 +203,14 @@ async def test_refresh_runner_options_survives_cache_write_failure() -> None:
 
     # The previous cache is dropped so a list from an older SDK is never used.
     clear.assert_called_once_with()
+
+
+def test_describe_invalid_test_parameters_declared_names_are_accepted() -> None:
+    """Names declared by selected tests (YAML config variables) are not runner options."""
+    parameters = {"endpointCommissionerControl": 1, "typo": 5}
+    message = describe_invalid_test_parameters(
+        parameters, OPTIONS, frozenset({"endpointCommissionerControl"})
+    )
+    assert message is not None
+    assert "'--typo'" in message
+    assert "endpointCommissionerControl" not in message

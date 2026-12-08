@@ -17,7 +17,7 @@ import json
 import re
 from functools import partial
 from http import HTTPStatus
-from typing import Any
+from typing import Any, Type
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from fastapi.encoders import jsonable_encoder
@@ -36,8 +36,9 @@ from app.models.test_run_execution import TestRunExecution
 from app.pics.pics_writer import PICSWriter
 from app.schemas.test_run_execution import TestRunExecutionUpdate
 from app.test_engine import TEST_ENGINE_ABORTING_TESTING_MESSAGE
+from app.test_engine.models import TestCase
 from app.test_engine.test_runner import AbortError, LoadingError, TestRunner
-from app.test_engine.test_script_manager import TestNotFound
+from app.test_engine.test_script_manager import TestNotFound, TestScriptManager
 from app.utils import (
     formated_datetime_now_str,
     remove_title_date,
@@ -121,20 +122,36 @@ def create_test_run_execution(
     return test_run_execution
 
 
-def _reject_invalid_test_parameters(config: dict | None) -> None:
+def _reject_invalid_test_parameters(
+    config: dict | None, test_cases: list[Type[TestCase]]
+) -> None:
     """Reject a run whose test parameters the SDK test runner would not accept.
 
-    Test parameters are forwarded as `--<name> <value>` to the SDK test runner, which
-    exits on the first unknown one, in the middle of the run. The runner's options
-    are cached when the Python test files are generated, so a mistyped parameter can
-    be reported here, before any run is created. If the cache is unavailable nothing
-    is rejected: the check done when the suite starts still applies.
+    Python tests forward test parameters as `--<name> <value>` to the SDK test runner,
+    which exits on the first unknown one, in the middle of the run. The runner's
+    options are cached when the Python test files are generated, so a mistyped
+    parameter can be reported here, before the run starts. If the cache is unavailable
+    nothing is rejected: the check done when the suite starts still applies.
+
+    Other tests (e.g. YAML) treat test parameters as config overrides, so the check
+    only applies if the run has Python tests, and parameters declared by the selected
+    tests themselves (YAML config variables) are always accepted.
     """
     test_parameters = (config or {}).get("test_parameters")
-    if not test_parameters or (runner_options := load_runner_options()) is None:
+    if not test_parameters or not any(c.uses_sdk_runner_options for c in test_cases):
+        return
+    if (runner_options := load_runner_options()) is None:
         return
 
-    if message := describe_invalid_test_parameters(test_parameters, runner_options):
+    declared = frozenset(
+        name
+        for case in test_cases
+        if not case.uses_sdk_runner_options
+        for name in case.default_test_parameters()
+    )
+    if message := describe_invalid_test_parameters(
+        test_parameters, runner_options, declared
+    ):
         raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=message)
 
 
@@ -206,7 +223,8 @@ def create_cli_test_run_execution(
     test_run_execution_in.certification_mode = False
 
     _reject_invalid_test_parameters(
-        execution_config if execution_config is not None else cli_project.config
+        execution_config if execution_config is not None else cli_project.config,
+        TestScriptManager().test_case_classes_for_selection(selected_tests),
     )
 
     test_run_execution = crud.test_run_execution.create(
@@ -355,9 +373,12 @@ def start_test_run_execution(
         )
 
     _reject_invalid_test_parameters(
-        test_run_execution.execution_config
-        if test_run_execution.execution_config is not None
-        else test_run_execution.project.config
+        (
+            test_run_execution.execution_config
+            if test_run_execution.execution_config is not None
+            else test_run_execution.project.config
+        ),
+        TestScriptManager().test_case_classes_for_execution(test_run_execution),
     )
 
     test_runner = TestRunner()

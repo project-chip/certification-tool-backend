@@ -1957,12 +1957,31 @@ _RUNNER_OPTIONS_PATH = (
 )
 
 
+class _PythonCase:
+    uses_sdk_runner_options = True
+
+    @classmethod
+    def default_test_parameters(cls) -> dict:
+        return {}
+
+
+class _YamlCase:
+    """Stands in for a YAML test with `endpointCommissionerControl` in its config."""
+
+    uses_sdk_runner_options = False
+
+    @classmethod
+    def default_test_parameters(cls) -> dict:
+        return {"endpointCommissionerControl": 0}
+
+
 def test_reject_invalid_test_parameters_unknown_option():
-    """A mistyped test parameter is rejected before any run is created."""
+    """A mistyped test parameter is rejected before the run starts."""
     with patch(_RUNNER_OPTIONS_PATH, return_value={"int-arg", "timeout"}):
         with pytest.raises(HTTPException) as exc_info:
             _reject_invalid_test_parameters(
-                {"test_parameters": {"int-arg": "A:1", "prompt_timeout": "5"}}
+                {"test_parameters": {"int-arg": "A:1", "prompt_timeout": "5"}},
+                [_PythonCase],
             )
 
     assert exc_info.value.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
@@ -1982,10 +2001,48 @@ def test_reject_invalid_test_parameters_unknown_option():
 )
 def test_reject_invalid_test_parameters_accepts_valid_or_empty(config):
     with patch(_RUNNER_OPTIONS_PATH, return_value={"int-arg", "timeout"}):
-        _reject_invalid_test_parameters(config)
+        _reject_invalid_test_parameters(config, [_PythonCase])
 
 
 def test_reject_invalid_test_parameters_skipped_without_cached_options():
     """With no cached options nothing is rejected on a guess."""
     with patch(_RUNNER_OPTIONS_PATH, return_value=None):
-        _reject_invalid_test_parameters({"test_parameters": {"anything": "1"}})
+        _reject_invalid_test_parameters(
+            {"test_parameters": {"anything": "1"}}, [_PythonCase]
+        )
+
+
+def test_reject_invalid_test_parameters_yaml_only_run_is_not_checked():
+    """YAML config overrides are not runner options (issue #1237)."""
+    with patch(_RUNNER_OPTIONS_PATH, return_value={"int-arg", "timeout"}) as options:
+        _reject_invalid_test_parameters(
+            {"test_parameters": {"endpointCommissionerControl": 1}}, [_YamlCase]
+        )
+    options.assert_not_called()
+
+
+def test_reject_invalid_test_parameters_mixed_run_accepts_yaml_config_names():
+    """In a mixed run a YAML config variable is valid, a typo is still rejected."""
+    with patch(_RUNNER_OPTIONS_PATH, return_value={"int-arg", "timeout"}):
+        _reject_invalid_test_parameters(
+            {"test_parameters": {"endpointCommissionerControl": 1, "int-arg": "A:1"}},
+            [_PythonCase, _YamlCase],
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            _reject_invalid_test_parameters(
+                {"test_parameters": {"endpointCommissionerControl": 1, "typo": 5}},
+                [_PythonCase, _YamlCase],
+            )
+
+    assert "'--typo'" in exc_info.value.detail
+    assert "endpointCommissionerControl" not in exc_info.value.detail
+
+
+def test_reject_invalid_test_parameters_yaml_name_rejected_for_python_only_run():
+    """A YAML config name is still a typo when only Python tests are selected."""
+    with patch(_RUNNER_OPTIONS_PATH, return_value={"int-arg", "timeout"}):
+        with pytest.raises(HTTPException):
+            _reject_invalid_test_parameters(
+                {"test_parameters": {"endpointCommissionerControl": 1}},
+                [_PythonCase],
+            )
