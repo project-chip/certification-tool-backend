@@ -54,6 +54,24 @@ TestSuiteClassType = Type[TestSuite]
 TestCaseClassType = Type[TestCase]
 
 
+def _refresh_custom_yaml():
+    """Re-read the custom YAML folder. Returns (refresh_done, previous collection).
+
+    Not done when the YAML test module is not available (DRY_RUN mode).
+    """
+    try:
+        from test_collections.matter.sdk_tests.support import yaml_tests
+    except ImportError:
+        return False, None
+    return True, yaml_tests.refresh_custom_yaml_collection()
+
+
+def _restore_custom_yaml(previous) -> None:
+    from test_collections.matter.sdk_tests.support import yaml_tests
+
+    yaml_tests.set_custom_collection(previous)
+
+
 def _snapshot_custom_files() -> Optional[dict[str, str]]:
     """Content hashes of the custom/ Python files, None if they cannot be read.
 
@@ -168,8 +186,9 @@ class TestScriptManager(object, metaclass=Singleton):
         """
         Re-run test collection discovery/registration in-process.
 
-        This re-generates the Python test JSON files (picking up side-loaded
-        additions/edits to custom test scripts) and re-discovers all test
+        This re-generates the Python test JSON files and re-reads the custom
+        YAML folder (picking up side-loaded additions/edits to custom test
+        scripts) and re-discovers all test
         collections, without requiring a backend restart.
 
         If rescanning fails, the previously loaded test collections are kept
@@ -202,7 +221,11 @@ class TestScriptManager(object, metaclass=Singleton):
                 previous_test_collections, self.test_collections
             )
 
+        yaml_refreshed = False
+        previous_custom_yaml = None
         try:
+            # Custom YAML tests are loaded once at import time; re-read them.
+            yaml_refreshed, previous_custom_yaml = _refresh_custom_yaml()
             await initialize_python_tests(script_errors=script_errors)
             self.test_collections = self._discover_test_collections()
             self._python_tests_initialized = True
@@ -211,6 +234,8 @@ class TestScriptManager(object, metaclass=Singleton):
         except Exception as e:
             logging.error(f"Failed to rescan test collections: {e}")
             self.test_collections = previous_test_collections
+            if yaml_refreshed:
+                _restore_custom_yaml(previous_custom_yaml)
             raise
 
         custom_files = _custom_file_changes(
