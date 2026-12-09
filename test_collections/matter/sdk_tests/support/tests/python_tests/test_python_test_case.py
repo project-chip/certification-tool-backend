@@ -715,7 +715,9 @@ async def test_execute_commissioning_nfc_drops_qr_code() -> None:
     captured_configs: List[Any] = []
 
     async def _capture_config(
-        config: Any, omit_commissioning_method: bool = False
+        config: Any,
+        omit_commissioning_method: bool = False,
+        runner_options: Any = None,
     ) -> List[str]:
         captured_configs.append(config)
         return []
@@ -763,7 +765,9 @@ async def test_execute_no_commissioning_nfc_preserves_qr_code() -> None:
     captured_configs: List[Any] = []
 
     async def _capture_config(
-        config: Any, omit_commissioning_method: bool = False
+        config: Any,
+        omit_commissioning_method: bool = False,
+        runner_options: Any = None,
     ) -> List[str]:
         captured_configs.append(config)
         return []
@@ -810,7 +814,9 @@ async def test_execute_commissioning_non_nfc_preserves_qr_code() -> None:
     captured_configs: List[Any] = []
 
     async def _capture_config(
-        config: Any, omit_commissioning_method: bool = False
+        config: Any,
+        omit_commissioning_method: bool = False,
+        runner_options: Any = None,
     ) -> List[str]:
         captured_configs.append(config)
         return []

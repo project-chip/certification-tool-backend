@@ -15,7 +15,7 @@
 #
 import asyncio
 from enum import Enum
-from typing import Optional, Type, TypeVar
+from typing import Optional, Type, TypeVar, cast
 
 from app.constants.shared_constants import DutPairingModeEnum
 from app.core.config import settings
@@ -31,6 +31,7 @@ from test_collections.matter.test_environment_config import TestEnvironmentConfi
 
 from ...sdk_container import SDKContainer
 from ...utils import PromptOption, dut_commissioning_hint, prompt_for_commissioning_mode
+from .test_case import PythonTestCase
 from .utils import (
     DUTCommissioningError,
     capture_admin_storage_file,
@@ -64,6 +65,8 @@ class PythonTestSuite(TestSuite):
     border_router: ThreadBorderRouter = ThreadBorderRouter()
     wifi_container: WiFiContainer = WiFiContainer()
     matter_config: Optional[TestEnvironmentConfigMatter] = None
+    # Options the SDK Python test runner accepts, read during setup.
+    runner_options: Optional[set[str]] = None
 
     @classmethod
     def class_factory(
@@ -118,9 +121,11 @@ class PythonTestSuite(TestSuite):
 
         # Reject unknown test parameters (e.g. a mistyped option) before touching
         # the DUT, instead of letting the runner fail in the middle of the run.
-        await validate_test_parameters(
+        self.runner_options = await validate_test_parameters(
             self.sdk_container, self.matter_config.test_parameters
         )
+        for test_case in self.test_cases:
+            cast(PythonTestCase, test_case).runner_options = self.runner_options
 
         # pcscd is required for NFC reader access regardless of pairing mode
         await asyncio.to_thread(
@@ -242,4 +247,6 @@ class CommissioningPythonTestSuite(PythonTestSuite, UserPromptSupport):
                 )
 
             logger.info("Commission DUT")
-            await commission_device(self.matter_config, logger=logger)
+            await commission_device(
+                self.matter_config, logger=logger, runner_options=self.runner_options
+            )
