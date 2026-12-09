@@ -128,6 +128,8 @@ class PythonTestCase(TestCase, UserPromptSupport):
     python_test: PythonTest
     python_test_version: str
     test_socket: Optional[SocketIO]
+    # Options the SDK Python test runner accepts, set by the test suite during setup.
+    runner_options: Optional[set[str]] = None
 
     def __init__(self, test_case_execution: TestCaseExecution) -> None:
         super().__init__(test_case_execution=test_case_execution)
@@ -760,6 +762,7 @@ class PythonTestCase(TestCase, UserPromptSupport):
             command_arguments = await generate_command_arguments(
                 config=config,
                 omit_commissioning_method=True,
+                runner_options=self.runner_options,
             )
             command.extend(command_arguments)
 
@@ -919,7 +922,9 @@ class LegacyPythonTestCase(PythonTestCase):
                         )
 
                     logger.info("Commission DUT")
-                    await commission_device(config, logger)
+                    await commission_device(
+                        config, logger, runner_options=self.runner_options
+                    )
 
             case PromptOption.FAIL:
                 logger.info("User chose prompt option NO")

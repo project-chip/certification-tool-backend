@@ -24,7 +24,10 @@ from ...yaml_tests.models.test_declarations import (
     YamlCaseDeclaration,
     YamlCollectionDeclaration,
 )
-from ...yaml_tests.sdk_yaml_tests import sdk_yaml_test_collection
+from ...yaml_tests.sdk_yaml_tests import (
+    declared_parameter_names,
+    sdk_yaml_test_collection,
+)
 
 
 @pytest.fixture
@@ -95,3 +98,17 @@ def test_simulated_suite(yaml_collection: YamlCollectionDeclaration) -> None:
     for test_case in simulated_suite.test_cases.values():
         assert isinstance(test_case, YamlCaseDeclaration)
         assert test_case.test_type == MatterTestType.SIMULATED
+
+
+def test_declared_parameter_names(yaml_collection: YamlCollectionDeclaration) -> None:
+    expected = {
+        name
+        for suite in yaml_collection.test_suites.values()
+        for case in suite.test_cases.values()
+        for name in case.class_ref.yaml_test.config
+    }
+
+    names = declared_parameter_names([yaml_collection, None])
+
+    assert {"nodeId", "cluster", "endpoint"} <= names
+    assert names == expected

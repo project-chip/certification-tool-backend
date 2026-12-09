@@ -27,6 +27,7 @@ from ...python_testing.runner_options import (
     load_runner_options,
     parse_runner_options,
     save_runner_options,
+    yaml_only_parameters,
 )
 
 HELP = (
@@ -203,3 +204,29 @@ async def test_refresh_runner_options_survives_cache_write_failure() -> None:
 
     # The previous cache is dropped so a list from an older SDK is never used.
     clear.assert_called_once_with()
+
+
+def test_yaml_only_parameters() -> None:
+    """YAML parameters are only kept for the runner if it has that exact option."""
+    parameters = {
+        "timeout": 5,
+        "endpoint": 1,
+        "enable-spec": "1",
+        "verbosity": "2",
+    }
+    yaml_names = {"timeout", "endpoint", "enable-spec"}
+
+    assert yaml_only_parameters(parameters, OPTIONS, yaml_names) == {
+        "endpoint",
+        "enable-spec",
+    }
+
+
+def test_describe_invalid_test_parameters_ignores_yaml_parameters() -> None:
+    message = describe_invalid_test_parameters(
+        {"endpoint": 1, "verbosity": "5"}, OPTIONS, {"endpoint"}
+    )
+
+    assert message is not None
+    assert "'--verbosity'" in message
+    assert "'--endpoint'" not in message
