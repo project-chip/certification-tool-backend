@@ -51,6 +51,7 @@ from test_collections.matter.sdk_tests.support.python_testing.runner_options imp
     describe_invalid_test_parameters,
     load_runner_options,
 )
+from test_collections.matter.sdk_tests.support.yaml_tests import YAML_PARAMETER_NAMES
 
 router = APIRouter()
 
@@ -129,14 +130,17 @@ def _reject_invalid_test_parameters(config: dict | None) -> None:
     Test parameters are forwarded as `--<name> <value>` to the SDK test runner, which
     exits on the first unknown one, in the middle of the run. The runner's options
     are cached when the Python test files are generated, so a mistyped parameter can
-    be reported here, before any run is created. If the cache is unavailable nothing
-    is rejected: the check done when the suite starts still applies.
+    be reported here, before any run is created. Parameters declared by YAML tests
+    are not reported. If the cache is unavailable nothing is rejected: the check done
+    when the suite starts still applies.
     """
     test_parameters = (config or {}).get("test_parameters")
     if not test_parameters or (runner_options := load_runner_options()) is None:
         return
 
-    if message := describe_invalid_test_parameters(test_parameters, runner_options):
+    if message := describe_invalid_test_parameters(
+        test_parameters, runner_options, YAML_PARAMETER_NAMES
+    ):
         raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=message)
 
 

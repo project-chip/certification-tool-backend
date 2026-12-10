@@ -47,7 +47,12 @@ from ...utils import (
     PromptOption,
     prompt_reuse_commissioning,
 )
-from ..runner_options import describe_invalid_test_parameters, parse_runner_options
+from ...yaml_tests import YAML_PARAMETER_NAMES
+from ..runner_options import (
+    describe_invalid_test_parameters,
+    parse_runner_options,
+    yaml_only_parameters,
+)
 
 # Command line params
 RUNNER_CLASS_PATH = "/root/python_testing/scripts/sdk/matter_testing_infrastructure/chip/testing/test_harness_client.py"  # noqa
@@ -77,8 +82,16 @@ _SHELL_SPECIAL = set("{[}\"'")
 
 
 async def generate_command_arguments(
-    config: TestEnvironmentConfigMatter, omit_commissioning_method: bool = False
+    config: TestEnvironmentConfigMatter,
+    omit_commissioning_method: bool = False,
+    runner_options: set[str] | None = None,
 ) -> list:
+    """Command line arguments for the SDK Python test runner.
+
+    `runner_options` are the options the runner accepts, as returned by
+    `validate_test_parameters`. With them, test parameters used only by YAML tests
+    are left out; without them, every test parameter is passed.
+    """
     dut_config = config.dut_config
     test_parameters = config.test_parameters
 
@@ -178,7 +191,19 @@ async def generate_command_arguments(
     # Other typed args (int-arg, string-arg, etc.) use plain NAME:VALUE pairs
     # with no spaces, so splitting on spaces is safe for them.
     if test_parameters:
+        skipped = (
+            yaml_only_parameters(test_parameters, runner_options, YAML_PARAMETER_NAMES)
+            if runner_options is not None
+            else set()
+        )
+        if skipped:
+            logger.info(
+                "Test parameters used only by YAML tests, not passed to the SDK Python"
+                f" test runner: {', '.join(sorted(skipped))}"
+            )
         for name, value in test_parameters.items():
+            if name in skipped:
+                continue
             # An empty PAA path would emit a flag with no value; it is either
             # replaced by the default above or omitted.
             if name == TEST_PARAMETER_PAA_TRUST_STORE_PATH_KEY and not paa_path:
@@ -260,7 +285,7 @@ def read_runner_options(sdk_container: SDKContainer) -> set[str] | None:
 
 async def validate_test_parameters(
     sdk_container: SDKContainer, test_parameters: dict | None
-) -> None:
+) -> set[str] | None:
     """Fail fast if test_parameters contain options the SDK test runner rejects.
 
     This is the safety net behind the check done when a test run is created through
@@ -271,11 +296,15 @@ async def validate_test_parameters(
     If the runner's options cannot be determined, validation is skipped: the runner
     itself still rejects bad arguments, this check only makes that failure earlier.
 
+    Returns:
+        The runner's options, to pass to `generate_command_arguments`. None if there
+        are no test parameters or the options cannot be determined.
+
     Raises:
         InvalidTestParametersError: if one or more test parameters are unknown.
     """
     if not test_parameters:
-        return
+        return None
 
     try:
         runner_options = await asyncio.to_thread(read_runner_options, sdk_container)
@@ -285,15 +314,18 @@ async def validate_test_parameters(
             "Could not read the SDK test runner options, skipping test parameter"
             f" validation: {error}"
         )
-        return
+        return None
 
     if runner_options is None:
         # read_runner_options already logged why the options are unavailable.
-        return
+        return None
 
-    message = describe_invalid_test_parameters(test_parameters, runner_options)
+    message = describe_invalid_test_parameters(
+        test_parameters, runner_options, YAML_PARAMETER_NAMES
+    )
     if message:
         raise InvalidTestParametersError(message)
+    return runner_options
 
 
 def __retrieve_storage_path(config: TestEnvironmentConfigMatter) -> Path:
@@ -380,11 +412,14 @@ def log_test_output_file(logger: loguru.Logger) -> None:
 async def commission_device(
     config: TestEnvironmentConfigMatter,
     logger: loguru.Logger,
+    runner_options: set[str] | None = None,
 ) -> None:
     sdk_container = SDKContainer(logger)
 
     command = [f"{RUNNER_CLASS_PATH} --commission"]
-    command_arguments = await generate_command_arguments(config)
+    command_arguments = await generate_command_arguments(
+        config, runner_options=runner_options
+    )
     command.extend(command_arguments)
 
     # Every call below is a blocking Docker API call or local file I/O

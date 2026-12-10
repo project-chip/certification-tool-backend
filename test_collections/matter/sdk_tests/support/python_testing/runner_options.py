@@ -30,6 +30,7 @@ import difflib
 import json
 import re
 from pathlib import Path
+from typing import Collection
 
 from app.test_engine.logger import test_engine_logger as logger
 
@@ -99,17 +100,40 @@ def _is_accepted_by_runner(name: str, runner_options: set[str]) -> bool:
     return sum(option.startswith(name) for option in runner_options) == 1
 
 
+def yaml_only_parameters(
+    test_parameters: dict,
+    runner_options: set[str],
+    yaml_parameter_names: Collection[str],
+) -> set[str]:
+    """Test parameters declared by YAML tests that are not a runner option name.
+
+    Only exact option names are matched: abbreviations are not considered.
+    """
+    return {
+        name
+        for name in test_parameters
+        if name in yaml_parameter_names and name not in runner_options
+    }
+
+
 def _find_invalid_test_parameters(
-    test_parameters: dict, runner_options: set[str]
+    test_parameters: dict,
+    runner_options: set[str],
+    yaml_parameter_names: Collection[str],
 ) -> list[str]:
     """One message per test parameter the runner would not accept.
 
     Mirrors argparse: an exact option name is always accepted, otherwise the name must
-    be an abbreviation of exactly one long option.
+    be an abbreviation of exactly one long option. Parameters in
+    `yaml_parameter_names` are never reported.
     """
     problems = []
     for name in test_parameters:
-        if not name or _is_accepted_by_runner(name, runner_options):
+        if (
+            not name
+            or name in yaml_parameter_names
+            or _is_accepted_by_runner(name, runner_options)
+        ):
             continue
         close = difflib.get_close_matches(
             name.replace("_", "-"), runner_options, n=1, cutoff=_SUGGESTION_CUTOFF
@@ -121,19 +145,27 @@ def _find_invalid_test_parameters(
 
 
 def describe_invalid_test_parameters(
-    test_parameters: dict | None, runner_options: set[str]
+    test_parameters: dict | None,
+    runner_options: set[str],
+    yaml_parameter_names: Collection[str] = frozenset(),
 ) -> str | None:
-    """Error message for test parameters the runner would reject, None if all are ok."""
+    """Error message for test parameters the runner would reject, None if all are ok.
+
+    Parameters in `yaml_parameter_names` are never reported.
+    """
     if not test_parameters:
         return None
-    problems = _find_invalid_test_parameters(test_parameters, runner_options)
+    problems = _find_invalid_test_parameters(
+        test_parameters, runner_options, yaml_parameter_names
+    )
     if not problems:
         return None
     # One parameter per line: this ends up in a terminal (th-cli) as well as in logs.
     listed = "\n".join(f"  {problem}" for problem in problems)
     return (
-        "Invalid test parameter(s) for the SDK test runner:\n"
+        "Invalid test parameter(s):\n"
         f"{listed}\n"
-        "No test was started. Test parameters are passed to test_harness_client.py"
-        " as '--<name> <value>'."
+        "No test was started. A test parameter must be an option of the SDK Python"
+        " test runner (passed to test_harness_client.py as '--<name> <value>') or be"
+        " declared in the config section of a YAML test."
     )
