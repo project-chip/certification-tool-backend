@@ -30,6 +30,7 @@ from test_collections.matter.test_environment_config import (
 )
 
 from ...exec_run_in_container import ExecResultExtended
+from ...python_testing.models import utils as python_testing_utils
 from ...python_testing.models.utils import (
     EXECUTABLE,
     RUNNER_CLASS_PATH,
@@ -1297,10 +1298,12 @@ def _runner_help_container(output: bytes = RUNNER_HELP.encode(), exit_code: int 
 async def test_validate_test_parameters_accepts_known_options() -> None:
     sdk_container = _runner_help_container()
 
-    await validate_test_parameters(
+    runner_options = await validate_test_parameters(
         sdk_container, {"int-arg": "A:1", "timeout": 5, "PICS": "x"}
     )
 
+    assert runner_options is not None
+    assert {"int-arg", "timeout", "PICS"} <= runner_options
     sdk_container.send_command.assert_called_once_with(
         "--help", prefix=f"{EXECUTABLE} {RUNNER_CLASS_PATH}"
     )
@@ -1317,7 +1320,7 @@ async def test_validate_test_parameters_accepts_unambiguous_prefix() -> None:
 async def test_validate_test_parameters_skips_when_empty(test_parameters) -> None:
     sdk_container = _runner_help_container()
 
-    await validate_test_parameters(sdk_container, test_parameters)
+    assert await validate_test_parameters(sdk_container, test_parameters) is None
 
     sdk_container.send_command.assert_not_called()
 
@@ -1353,7 +1356,7 @@ async def test_validate_test_parameters_skips_when_help_unavailable(
     """If the runner options can't be read, don't block the run on a guess."""
     sdk_container = _runner_help_container(**help_kwargs)
 
-    await validate_test_parameters(sdk_container, {"anything": "1"})
+    assert await validate_test_parameters(sdk_container, {"anything": "1"}) is None
 
 
 @pytest.mark.asyncio
@@ -1362,7 +1365,7 @@ async def test_validate_test_parameters_skips_when_probe_raises() -> None:
     sdk_container = mock.MagicMock()
     sdk_container.send_command.side_effect = RuntimeError("docker error")
 
-    await validate_test_parameters(sdk_container, {"anything": "1"})
+    assert await validate_test_parameters(sdk_container, {"anything": "1"}) is None
 
 
 NATIVE_LINE = "\x1b[0;32m[1794955401.307] [35:44] [EM] >>> message\x1b[0m"
@@ -1433,4 +1436,73 @@ def test_log_test_output_file_formats_native_log_lines(tmp_path: Path) -> None:
 
     fake_logger.log.assert_called_once_with(
         PYTHON_TEST_LEVEL, f"{FORMATTED_LINE}\n[MatterTest] python line\n"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Parameters used only by YAML tests
+# ---------------------------------------------------------------------------
+
+_YAML_NAMES = frozenset({"endpoint", "yamlOnlyKey"})
+
+
+@pytest.mark.asyncio
+async def test_generate_command_arguments_skips_yaml_only_parameters() -> None:
+    config = _on_network_config(
+        {"yamlOnlyKey": "1", "endpoint": "2", "test-argument": "3"}
+    )
+
+    with mock.patch.object(python_testing_utils, "YAML_PARAMETER_NAMES", _YAML_NAMES):
+        arguments = await generate_command_arguments(
+            config=config, runner_options={"endpoint", "test-argument"}
+        )
+
+    assert "--endpoint 2" in arguments
+    assert "--test-argument 3" in arguments
+    assert not any("yamlOnlyKey" in argument for argument in arguments)
+
+
+@pytest.mark.asyncio
+async def test_generate_command_arguments_passes_all_without_runner_options() -> None:
+    config = _on_network_config({"yamlOnlyKey": "1"})
+
+    with mock.patch.object(python_testing_utils, "YAML_PARAMETER_NAMES", _YAML_NAMES):
+        arguments = await generate_command_arguments(config=config)
+
+    assert "--yamlOnlyKey 1" in arguments
+
+
+@pytest.mark.asyncio
+async def test_validate_test_parameters_accepts_yaml_parameters() -> None:
+    with mock.patch.object(python_testing_utils, "YAML_PARAMETER_NAMES", _YAML_NAMES):
+        await validate_test_parameters(
+            _runner_help_container(), {"int-arg": "A:1", "yamlOnlyKey": "1"}
+        )
+
+
+@pytest.mark.asyncio
+async def test_commission_device_passes_runner_options() -> None:
+    sdk_container: SDKContainer = SDKContainer()
+    runner_options = {"endpoint"}
+    mock_result = ExecResultExtended(0, "log output".encode(), "ID", mock.MagicMock())
+
+    with mock.patch.object(
+        target=sdk_container, attribute="send_command", return_value=mock_result
+    ), mock.patch.object(
+        python_testing_utils, "generate_command_arguments", return_value=[]
+    ) as mock_generate, mock.patch.object(
+        python_testing_utils, "handle_logs"
+    ), mock.patch.object(
+        python_testing_utils, "log_test_output_file"
+    ), mock.patch.object(
+        target=sdk_container, attribute="exec_exit_code", return_value=0
+    ):
+        await commission_device(
+            default_environment_config,  # type: ignore
+            test_engine_logger,
+            runner_options=runner_options,
+        )
+
+    mock_generate.assert_called_once_with(
+        default_environment_config, runner_options=runner_options
     )

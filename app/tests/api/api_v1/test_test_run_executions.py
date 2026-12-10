@@ -1985,6 +1985,15 @@ def test_reject_invalid_test_parameters_accepts_valid_or_empty(config):
         _reject_invalid_test_parameters(config)
 
 
+def test_reject_invalid_test_parameters_accepts_yaml_parameters():
+    """Parameters declared by YAML tests are not rejected."""
+    with patch(_RUNNER_OPTIONS_PATH, return_value={"int-arg", "timeout"}), patch(
+        "app.api.api_v1.endpoints.test_run_executions.YAML_PARAMETER_NAMES",
+        frozenset({"yamlOnlyKey"}),
+    ):
+        _reject_invalid_test_parameters({"test_parameters": {"yamlOnlyKey": "1"}})
+
+
 def test_reject_invalid_test_parameters_skipped_without_cached_options():
     """With no cached options nothing is rejected on a guess."""
     with patch(_RUNNER_OPTIONS_PATH, return_value=None):

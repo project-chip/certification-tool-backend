@@ -344,6 +344,51 @@ async def test_commissioning_suite_setup_with_pics() -> None:
 
 
 @pytest.mark.asyncio
+async def test_suite_setup_passes_runner_options() -> None:
+    """The runner options read during setup reach the test cases and commissioning."""
+    sdk_container: SDKContainer = SDKContainer()
+    suite_class: Type[PythonTestSuite] = PythonTestSuite.class_factory(
+        suite_type=SuiteType.COMMISSIONING,
+        name="SomeSuite",
+        python_test_version="best_version",
+        mandatory=False,
+    )
+    suite_instance = suite_class(TestSuiteExecution())
+    test_case = mock.MagicMock(runner_options=None)
+    suite_instance.test_cases = [test_case]
+    runner_options = {"endpoint", "int-arg"}
+
+    mock_prompt_response = mock.Mock()
+    mock_prompt_response.response = PromptOption.PASS
+
+    module = (
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_suite"
+    )
+    with mock.patch.object(target=sdk_container, attribute="start"), mock.patch(
+        target=f"{module}.PythonTestSuite.pics",
+        new_callable=PICS,
+    ), mock.patch.object(target=sdk_container, attribute="set_pics"), mock.patch(
+        target=f"{module}.validate_test_parameters",
+        return_value=runner_options,
+    ), mock.patch(
+        target=f"{module}.prompt_for_commissioning_mode",
+    ), mock.patch(
+        target=f"{module}.commission_device",
+    ) as mock_commission_device, mock.patch(
+        target=f"{module}.PythonTestSuite.config",
+        new_callable=mock.PropertyMock,
+        return_value=default_environment_config.__dict__,
+    ), mock.patch(
+        "app.user_prompt_support.user_prompt_support.UserPromptSupport.send_prompt_request",
+        return_value=mock_prompt_response,
+    ):
+        await suite_instance.setup()
+
+    assert test_case.runner_options == runner_options
+    assert mock_commission_device.call_args.kwargs["runner_options"] == runner_options
+
+
+@pytest.mark.asyncio
 async def test_commissioning_suite_setup() -> None:
     """Test that PythonTestSuite.setup is called when CommissioningPythonTestSuite.setup
     is called. We do this as CommissioningPythonTestSuite inherits from PythonTestSuite.
