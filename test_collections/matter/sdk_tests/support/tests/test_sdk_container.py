@@ -288,3 +288,155 @@ async def test_start_mounts_apps_dir_read_only(real_sdk_container) -> None:  # n
 
     # clean up:
     real_sdk_container._SDKContainer__container = None
+
+
+@pytest.mark.asyncio
+async def test_start_mounts_exchange_folder_and_sets_env_var_when_present(
+    real_sdk_container,  # noqa
+    tmp_path,
+) -> None:
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.sdk_container.EXCHANGE_PATH",
+        tmp_path,
+    ), mock.patch.object(
+        target=real_sdk_container, attribute="is_running", return_value=False
+    ), mock.patch.object(
+        target=container_manager, attribute="get_container", return_value=None
+    ), mock.patch.object(
+        target=container_manager, attribute="create_container"
+    ) as mock_create_container:
+        await real_sdk_container.start()
+
+    run_parameters = mock_create_container.call_args.args[1]
+    # Same path inside and outside, so there is nothing to translate
+    assert run_parameters["volumes"][tmp_path] == {
+        "bind": str(tmp_path),
+        "mode": "rw",
+    }
+    assert run_parameters["environment"] == {"TH_EXCHANGE_DIR": str(tmp_path)}
+    # The shared class-level parameters must not be mutated
+    assert tmp_path not in real_sdk_container.run_parameters["volumes"]
+    assert "environment" not in real_sdk_container.run_parameters
+
+    # clean up:
+    real_sdk_container._SDKContainer__container = None
+
+
+@pytest.mark.asyncio
+async def test_start_creates_exchange_subdirs_when_root_exists(
+    real_sdk_container,  # noqa
+    tmp_path,
+) -> None:
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.sdk_container.EXCHANGE_PATH",
+        tmp_path,
+    ), mock.patch.object(
+        target=real_sdk_container, attribute="is_running", return_value=False
+    ), mock.patch.object(
+        target=container_manager, attribute="get_container", return_value=None
+    ), mock.patch.object(
+        target=container_manager, attribute="create_container"
+    ):
+        await real_sdk_container.start()
+
+    assert (tmp_path / "in").is_dir()
+    assert (tmp_path / "out").is_dir()
+
+    # clean up:
+    real_sdk_container._SDKContainer__container = None
+
+
+@pytest.mark.asyncio
+async def test_start_does_not_create_missing_exchange_root(
+    real_sdk_container,  # noqa
+    tmp_path,
+) -> None:
+    missing_root = tmp_path / "th-exchange"
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.sdk_container.EXCHANGE_PATH",
+        missing_root,
+    ), mock.patch.object(
+        target=real_sdk_container, attribute="is_running", return_value=False
+    ), mock.patch.object(
+        target=container_manager, attribute="get_container", return_value=None
+    ), mock.patch.object(
+        target=container_manager, attribute="create_container"
+    ) as mock_create_container:
+        await real_sdk_container.start()
+
+    # Container still starts; nothing is mounted and the root is left for the host
+    mock_create_container.assert_called_once()
+    run_parameters = mock_create_container.call_args.args[1]
+    assert missing_root not in run_parameters["volumes"]
+    assert "environment" not in run_parameters
+    assert not missing_root.exists()
+
+    # clean up:
+    real_sdk_container._SDKContainer__container = None
+
+
+@pytest.mark.asyncio
+async def test_start_continues_when_exchange_folder_cannot_be_checked(
+    real_sdk_container,  # noqa
+) -> None:
+    # Path.is_dir() only turns "not found" into False. Other errors (permission,
+    # I/O) are raised, and must not stop the SDK container from starting.
+    unreadable = mock.MagicMock()
+    unreadable.is_dir.side_effect = PermissionError("Permission denied")
+    unreadable.__str__.return_value = "/var/th-exchange"
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.sdk_container.EXCHANGE_PATH",
+        unreadable,
+    ), mock.patch.object(
+        target=real_sdk_container, attribute="is_running", return_value=False
+    ), mock.patch.object(
+        target=real_sdk_container, attribute="logger"
+    ) as mock_logger, mock.patch.object(
+        target=container_manager, attribute="get_container", return_value=None
+    ), mock.patch.object(
+        target=container_manager, attribute="create_container"
+    ) as mock_create_container:
+        await real_sdk_container.start()
+
+    mock_create_container.assert_called_once()
+    run_parameters = mock_create_container.call_args.args[1]
+    assert "environment" not in run_parameters
+    assert not any(str(key) == "/var/th-exchange" for key in run_parameters["volumes"])
+
+    # Logged once as an error with the cause, not as the "not found" warning
+    mock_logger.error.assert_called_once()
+    assert "Permission denied" in mock_logger.error.call_args.args[0]
+    mock_logger.warning.assert_not_called()
+
+    # clean up:
+    real_sdk_container._SDKContainer__container = None
+
+
+@pytest.mark.asyncio
+async def test_start_warns_without_error_when_exchange_folder_missing(
+    real_sdk_container,  # noqa
+    tmp_path,
+) -> None:
+    missing_root = tmp_path / "th-exchange"
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.sdk_container.EXCHANGE_PATH",
+        missing_root,
+    ), mock.patch.object(
+        target=real_sdk_container, attribute="is_running", return_value=False
+    ), mock.patch.object(
+        target=real_sdk_container, attribute="logger"
+    ) as mock_logger, mock.patch.object(
+        target=container_manager, attribute="get_container", return_value=None
+    ), mock.patch.object(
+        target=container_manager, attribute="create_container"
+    ):
+        await real_sdk_container.start()
+
+    mock_logger.error.assert_not_called()
+    assert any(
+        "not found" in call.args[0] for call in mock_logger.warning.call_args_list
+    )
+
+    # clean up:
+    real_sdk_container._SDKContainer__container = None

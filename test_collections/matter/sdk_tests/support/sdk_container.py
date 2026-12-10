@@ -40,6 +40,13 @@ from .wifi_container import WIFI_FIXTURE_ROOT
 LOCAL_LOGS_PATH = Path("/var/tmp")
 DOCKER_LOGS_PATH = "/logs"
 
+# Exchange folder: persistent place to pass files in (in/) and out (out/) of tests.
+# Mounted at the same absolute path on the host, in the backend and in the SDK
+# container, so there is nothing to translate. Never cleaned up by the TH.
+EXCHANGE_PATH = Path("/var/th-exchange")
+EXCHANGE_ENV_VAR = "TH_EXCHANGE_DIR"
+EXCHANGE_SUBDIRS = ("in", "out")
+
 # PAA Cert mount
 LOCAL_PAA_CERTS_PATH = Path("/var/paa-root-certs")
 DOCKER_PAA_CERTS_PATH = "/paa-root-certs"
@@ -173,12 +180,62 @@ class SDKContainer(metaclass=Singleton):
         else:
             return container_manager.is_running(self.__container)
 
+    def __exchange_folder_available(self) -> bool:
+        """Whether the exchange folder can be used. Never raises.
+
+        Called once per start, and the result is reused, so a failure is logged once.
+        Two different outcomes are logged separately so they can be told apart:
+        - the folder is not there: a warning with how to create it;
+        - the folder can't be checked (e.g. a permission or I/O error on stat, which
+          Path.is_dir() raises instead of returning False): an error with the cause.
+        In both cases the SDK container starts without the exchange folder.
+        """
+        try:
+            if EXCHANGE_PATH.is_dir():
+                return True
+        except OSError as error:
+            self.logger.error(
+                f"Could not check the exchange folder {EXCHANGE_PATH}, starting"
+                f" without it: {error}"
+            )
+            return False
+        self.logger.warning(
+            f"Exchange folder {EXCHANGE_PATH} not found; run"
+            " scripts/setup-exchange-folder.sh on the TH host and restart the TH"
+            " to pass files in/out of the tests."
+        )
+        return False
+
+    def __ensure_exchange_dirs(self) -> None:
+        """Best-effort creation of the in/ and out/ folders of the exchange folder.
+
+        The backend sees the exchange folder at the same path as the host, so it can
+        create the subfolders tests write to. Only call when the folder exists (this
+        never creates the root), and it never blocks the container start.
+        """
+        for subdir in EXCHANGE_SUBDIRS:
+            try:
+                (EXCHANGE_PATH / subdir).mkdir(exist_ok=True)
+                # Container runs as root: keep the TH user able to manage the files.
+                (EXCHANGE_PATH / subdir).chmod(0o777)
+            except OSError as error:
+                self.logger.warning(
+                    f"Could not prepare {EXCHANGE_PATH / subdir}: {error}"
+                )
+
     @staticmethod
-    def __optional_volumes(apps_dir: Optional[str] = None) -> Dict[Any, Any]:
+    def __optional_volumes(
+        apps_dir: Optional[str] = None, exchange_available: bool = False
+    ) -> Dict[Any, Any]:
         # Only mount paths that exist on the host, so hosts without them
         # (no Wi-Fi hardware, Docker Desktop for Mac, rootless Docker) can
         # still start the SDK container.
         volumes: Dict[Any, Any] = {}
+
+        # The backend only sees this folder when start.sh mounted it into it (same
+        # path as on the host), so seeing it here means the host has it too.
+        if exchange_available:
+            volumes[EXCHANGE_PATH] = {"bind": str(EXCHANGE_PATH), "mode": "rw"}
 
         if LOCAL_WPA_SUPPLICANT_PATH.is_dir():
             volumes[LOCAL_WPA_SUPPLICANT_PATH] = {
@@ -215,13 +272,20 @@ class SDKContainer(metaclass=Singleton):
         # Ensure there's no existing container running using the same name.
         self.__destroy_existing_container(enable_container_logs)
 
+        exchange_available = self.__exchange_folder_available()
+        if exchange_available:
+            self.__ensure_exchange_dirs()
+
         run_parameters = {
             **self.run_parameters,
             "volumes": {
                 **self.run_parameters["volumes"],
-                **self.__optional_volumes(apps_dir),
+                **self.__optional_volumes(apps_dir, exchange_available),
             },
         }
+        if exchange_available:
+            # Lets tests detect they run inside the TH and where to put their files.
+            run_parameters["environment"] = {EXCHANGE_ENV_VAR: str(EXCHANGE_PATH)}
 
         # Async return when the container is running
         self.__container = await container_manager.create_container(
