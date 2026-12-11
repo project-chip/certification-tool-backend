@@ -65,6 +65,7 @@ from .utils import (
     commission_device,
     format_native_log_line,
     generate_command_arguments,
+    remove_stale_test_output_file,
     should_perform_new_commissioning,
 )
 
@@ -766,6 +767,7 @@ class PythonTestCase(TestCase, UserPromptSupport):
             if self.sdk_container.pics_file_created:
                 command.append(f" --PICS {PICS_FILE_PATH}")
 
+            remove_stale_test_output_file(logger)
             exec_result = self.sdk_container.send_command(
                 command,
                 prefix=EXECUTABLE,
