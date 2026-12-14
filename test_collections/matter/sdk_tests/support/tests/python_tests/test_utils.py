@@ -44,6 +44,7 @@ from ...python_testing.models.utils import (
     generate_command_arguments,
     handle_logs,
     log_test_output_file,
+    remove_stale_test_output_file,
     should_perform_new_commissioning,
     validate_test_parameters,
 )
@@ -1470,3 +1471,34 @@ async def test_commission_device_passes_runner_options() -> None:
     mock_generate.assert_called_once_with(
         default_environment_config, runner_options=runner_options
     )
+
+
+_UTILS_MODULE = (
+    "test_collections.matter.sdk_tests.support.python_testing.models.utils"
+)
+
+
+def test_remove_stale_test_output_file_removes_leftover(tmp_path) -> None:  # type: ignore
+    output_file = tmp_path / "test_output.txt"
+    output_file.write_text("output of a previous run")
+
+    with mock.patch(f"{_UTILS_MODULE}._test_output_file_path") as path_mock:
+        path_mock.return_value = output_file
+        remove_stale_test_output_file(mock.MagicMock())
+
+    assert not output_file.exists()
+
+
+def test_remove_stale_test_output_file_missing_file_is_ok(tmp_path) -> None:  # type: ignore
+    with mock.patch(f"{_UTILS_MODULE}._test_output_file_path") as path_mock:
+        path_mock.return_value = tmp_path / "test_output.txt"
+        remove_stale_test_output_file(mock.MagicMock())
+
+
+def test_remove_stale_test_output_file_warns_on_os_error(tmp_path) -> None:  # type: ignore
+    logger = mock.MagicMock()
+    with mock.patch(f"{_UTILS_MODULE}._test_output_file_path") as path_mock:
+        path_mock.return_value.unlink.side_effect = PermissionError("denied")
+        remove_stale_test_output_file(logger)
+
+    logger.warning.assert_called_once()

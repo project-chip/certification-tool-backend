@@ -382,6 +382,28 @@ def capture_admin_storage_file(
     __copy_admin_storage_file(config, logger)
 
 
+def _test_output_file_path() -> Path:
+    # Navigate up to the sdk_tests directory
+    sdk_tests_path = next(
+        (p for p in Path(__file__).resolve().parents if p.name == "sdk_tests"),
+        Path(__file__).parents[3],
+    )
+    return sdk_tests_path / TEST_OUTPUT_FILE_PATH
+
+
+def remove_stale_test_output_file(logger: loguru.Logger) -> None:
+    """Remove test_output.txt left over from a previous execution.
+
+    The SDK only (re)creates this file once it gets past argument parsing. If it
+    fails earlier (e.g. no NFC tag on the reader), the file from the previous run
+    would otherwise be logged as if it belonged to the current one.
+    """
+    try:
+        _test_output_file_path().unlink(missing_ok=True)
+    except OSError as e:
+        logger.warning(f"Could not remove stale test_output.txt: {e}")
+
+
 def log_test_output_file(logger: loguru.Logger) -> None:
     """Log the entire content of test_output.txt file.
 
@@ -389,12 +411,7 @@ def log_test_output_file(logger: loguru.Logger) -> None:
         logger: Logger instance to write logs to
     """
     try:
-        # Navigate up 3 levels from utils.py to sdk_tests directory
-        sdk_tests_path = next(
-            (p for p in Path(__file__).resolve().parents if p.name == "sdk_tests"),
-            Path(__file__).parents[3],
-        )
-        file_output_path = sdk_tests_path / TEST_OUTPUT_FILE_PATH
+        file_output_path = _test_output_file_path()
 
         if file_output_path.exists():
             with open(file_output_path, "r", encoding="utf-8", errors="replace") as f:
@@ -421,6 +438,8 @@ async def commission_device(
         config, runner_options=runner_options
     )
     command.extend(command_arguments)
+
+    remove_stale_test_output_file(logger)
 
     # Every call below is a blocking Docker API call or local file I/O
     # (send_command/exec_exit_code hit the Docker daemon; handle_logs blocks
