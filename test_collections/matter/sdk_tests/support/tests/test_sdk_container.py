@@ -17,6 +17,7 @@
 # type: ignore
 # Ignore mypy type check for this file
 
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -27,11 +28,6 @@ from app.tests.utils.docker import make_fake_container
 from test_collections.matter.config import matter_settings
 
 from ..exec_run_in_container import ExecResultExtended
-from ..sdk_container import (
-    DOCKER_EXCHANGE_PATH,
-    EXCHANGE_ENV_VAR,
-    LOCAL_EXCHANGE_PATH,
-)
 
 
 @pytest.mark.asyncio
@@ -298,8 +294,9 @@ async def test_start_mounts_apps_dir_read_only(real_sdk_container) -> None:  # n
 def test_exchange_folder_mounted_with_env_var(real_sdk_container) -> None:  # noqa
     run_parameters = real_sdk_container.run_parameters
 
-    assert run_parameters["volumes"][LOCAL_EXCHANGE_PATH] == {
-        "bind": DOCKER_EXCHANGE_PATH,
-        "mode": "rw",
-    }
-    assert run_parameters["environment"] == {EXCHANGE_ENV_VAR: DOCKER_EXCHANGE_PATH}
+    # Literal values on purpose: they are the contract with the tests running in the
+    # container, and the sdk_container module is replaced by a mock at import time.
+    assert run_parameters["volumes"][
+        Path("/home/ubuntu/certification-tool/th-exchange")
+    ] == {"bind": "/var/th-exchange", "mode": "rw"}
+    assert run_parameters["environment"] == {"TH_EXCHANGE_DIR": "/var/th-exchange"}
