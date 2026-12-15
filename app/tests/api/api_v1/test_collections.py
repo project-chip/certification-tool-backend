@@ -163,19 +163,41 @@ def test_rescan_test_collections_failure_keeps_previous_collections(
 
 RUNNER_OPTIONS_LOADER = "app.api.api_v1.endpoints.test_collections.load_runner_options"
 
+RUNNER_HELP_LOADER = "app.api.api_v1.endpoints.test_collections.load_runner_help"
+
 
 def test_read_runner_options(client: TestClient) -> None:
-    with patch(RUNNER_OPTIONS_LOADER, return_value={"timeout", "int-arg"}):
+    with (
+        patch(RUNNER_OPTIONS_LOADER, return_value={"timeout", "int-arg"}),
+        patch(RUNNER_HELP_LOADER, return_value=None),
+    ):
         response = client.get(f"{settings.API_V1_STR}/test_collections/runner_options")
 
     assert response.status_code == HTTPStatus.OK
-    assert response.json() == {"available": True, "options": ["int-arg", "timeout"]}
+    assert response.json() == {
+        "available": True,
+        "options": ["int-arg", "timeout"],
+        "help": None,
+    }
 
 
 def test_read_runner_options_unavailable(client: TestClient) -> None:
     # The cache is missing, empty or invalid: not an error, just nothing to validate with
-    with patch(RUNNER_OPTIONS_LOADER, return_value=None):
+    with (
+        patch(RUNNER_OPTIONS_LOADER, return_value=None),
+        patch(RUNNER_HELP_LOADER, return_value=None),
+    ):
         response = client.get(f"{settings.API_V1_STR}/test_collections/runner_options")
 
     assert response.status_code == HTTPStatus.OK
-    assert response.json() == {"available": False, "options": []}
+    assert response.json() == {"available": False, "options": [], "help": None}
+
+
+def test_read_runner_options_includes_help(client: TestClient) -> None:
+    with (
+        patch(RUNNER_OPTIONS_LOADER, return_value={"timeout"}),
+        patch(RUNNER_HELP_LOADER, return_value="--timeout  seconds to wait"),
+    ):
+        response = client.get(f"{settings.API_V1_STR}/test_collections/runner_options")
+
+    assert response.json()["help"] == "--timeout  seconds to wait"
