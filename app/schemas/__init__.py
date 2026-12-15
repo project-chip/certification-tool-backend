@@ -30,6 +30,7 @@ from .test_collections import (
     CustomFileChange,
     CustomFileChanges,
     RescanChanges,
+    RunnerOptions,
     ScriptError,
     TestCaseChange,
     TestCollections,

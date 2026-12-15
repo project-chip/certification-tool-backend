@@ -103,3 +103,13 @@ class TestCollections(BaseModel):
     # separate response model sharing test_collections, because the CLI's
     # OpenAPI client generator mis-names two such models.
     changes: Optional[RescanChanges] = None
+
+
+class RunnerOptions(BaseModel):
+    """Options accepted by the SDK Python test runner, as cached by the backend."""
+
+    # False when the cache is unavailable (missing, empty or invalid). The backend
+    # then does not validate the test parameters of Python tests when a run is created.
+    available: bool
+    # Long option names without the leading dashes, sorted. Empty if not available.
+    options: list[str] = []

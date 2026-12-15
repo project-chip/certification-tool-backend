@@ -19,11 +19,14 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from loguru import logger
 
-from app.schemas import TestCollections
+from app.schemas import RunnerOptions, TestCollections
 from app.schemas.test_runner_status import TestRunnerState
 from app.test_engine import TEST_ENGINE_BUSY_MESSAGE
 from app.test_engine.test_runner import TestRunner
 from app.test_engine.test_script_manager import test_script_manager
+from test_collections.matter.sdk_tests.support.python_testing.runner_options import (
+    load_runner_options,
+)
 
 router = APIRouter()
 
@@ -39,6 +42,23 @@ def read_test_collections() -> Any:
             k: v.as_dict() for k, v in test_script_manager.test_collections.items()
         }
     }
+
+
+@router.get("/runner_options", response_model=RunnerOptions)
+def read_runner_options() -> Any:
+    """
+    Retrieve the options accepted by the SDK Python test runner.
+
+    These are the names (without the leading dashes) that can be used as
+    `test_parameters` of Python tests. They are cached when the Python test files
+    are generated (backend startup and rescan). If the cache is unavailable,
+    `available` is false and `options` is empty: the test parameters of Python
+    tests are then not validated when a test run is created.
+    """
+    options = load_runner_options()
+    if options is None:
+        return {"available": False, "options": []}
+    return {"available": True, "options": sorted(options)}
 
 
 @router.post("/rescan", response_model=TestCollections)

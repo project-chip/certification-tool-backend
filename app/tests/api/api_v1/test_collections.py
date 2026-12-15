@@ -159,3 +159,23 @@ def test_rescan_test_collections_failure_keeps_previous_collections(
     assert "Failed to rescan test collections" in content["detail"]
     # Previously loaded test collections remain available.
     assert test_script_manager.test_collections == previous_collections
+
+
+RUNNER_OPTIONS_LOADER = "app.api.api_v1.endpoints.test_collections.load_runner_options"
+
+
+def test_read_runner_options(client: TestClient) -> None:
+    with patch(RUNNER_OPTIONS_LOADER, return_value={"timeout", "int-arg"}):
+        response = client.get(f"{settings.API_V1_STR}/test_collections/runner_options")
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {"available": True, "options": ["int-arg", "timeout"]}
+
+
+def test_read_runner_options_unavailable(client: TestClient) -> None:
+    # The cache is missing, empty or invalid: not an error, just nothing to validate with
+    with patch(RUNNER_OPTIONS_LOADER, return_value=None):
+        response = client.get(f"{settings.API_V1_STR}/test_collections/runner_options")
+
+    assert response.status_code == HTTPStatus.OK
+    assert response.json() == {"available": False, "options": []}
