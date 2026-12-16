@@ -313,6 +313,7 @@ async def test_start_mounts_apps_dir_read_only(real_sdk_container) -> None:  # n
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("backend_filepath_on_host", [None, ""])
 async def test_start_fails_without_backend_filepath_on_host(
     real_sdk_container,  # noqa
     monkeypatch,
