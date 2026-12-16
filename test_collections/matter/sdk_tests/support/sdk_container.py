@@ -41,48 +41,10 @@ from .wifi_container import WIFI_FIXTURE_ROOT
 LOCAL_LOGS_PATH = Path("/var/tmp")
 DOCKER_LOGS_PATH = "/logs"
 
-# Exchange folder mount: a git-ignored folder in the TH install directory, created by
-# scripts/start.sh, to pass files in and out of the tests (e.g. provider_log_path).
-# The TH never cleans it up.
+# Exchange folder: created by scripts/start.sh, to pass files in and out of the tests.
 DOCKER_EXCHANGE_PATH = "/var/th-exchange"
-# Set in the SDK container, so tests can detect they run in the TH and where to put
-# their files.
+# Lets tests detect they run in the TH and find the folder.
 EXCHANGE_ENV_VAR = "TH_EXCHANGE_DIR"
-
-
-def exchange_host_path(backend_filepath_on_host: Optional[str]) -> Optional[Path]:
-    """Host path of the exchange folder: th-exchange, next to the backend folder.
-
-    BACKEND_FILEPATH_ON_HOST (set by scripts/start.sh, passed by docker-compose) is the
-    backend folder on the host, so this doesn't depend on the user name. Without it
-    (e.g. plain docker compose) the host path is unknown and None is returned, instead
-    of guessing: Docker would create the wrong folder on the host.
-    """
-    if not backend_filepath_on_host:
-        return None
-    return Path(backend_filepath_on_host).parent / "th-exchange"
-
-
-def exchange_run_parameters(backend_filepath_on_host: Optional[str]) -> Dict[str, Any]:
-    """Volume and environment sharing the exchange folder with the SDK container.
-
-    Both are empty when the host path is unknown.
-    """
-    host_path = exchange_host_path(backend_filepath_on_host)
-    if host_path is None:
-        return {"volumes": {}, "environment": {}}
-    return {
-        "volumes": {host_path: {"bind": DOCKER_EXCHANGE_PATH, "mode": "rw"}},
-        "environment": {EXCHANGE_ENV_VAR: DOCKER_EXCHANGE_PATH},
-    }
-
-
-EXCHANGE_RUN_PARAMETERS = exchange_run_parameters(os.getenv("BACKEND_FILEPATH_ON_HOST"))
-if not EXCHANGE_RUN_PARAMETERS["volumes"]:
-    logger.warning(
-        "BACKEND_FILEPATH_ON_HOST is not set, so the exchange folder is not mounted"
-        " into the SDK container. Start the TH with scripts/start.sh to use it."
-    )
 
 # PAA Cert mount
 LOCAL_PAA_CERTS_PATH = Path("/var/paa-root-certs")
@@ -143,7 +105,6 @@ class SDKContainer(metaclass=Singleton):
         "network": "host",
         "name": container_name,
         "command": "tail -f /dev/null",  # while true
-        "environment": EXCHANGE_RUN_PARAMETERS["environment"],
         "volumes": {
             "/var/run/dbus/system_bus_socket": {
                 "bind": "/var/run/dbus/system_bus_socket",
@@ -162,7 +123,6 @@ class SDKContainer(metaclass=Singleton):
                 "bind": DOCKER_LOGS_PATH,
                 "mode": "rw",
             },
-            **EXCHANGE_RUN_PARAMETERS["volumes"],
             LOCAL_PAA_CERTS_PATH: {
                 "bind": DOCKER_PAA_CERTS_PATH,
                 "mode": "ro",
@@ -258,13 +218,22 @@ class SDKContainer(metaclass=Singleton):
             )
             return
 
+        # Set by scripts/start.sh (blank, not missing, in docker compose). Checked
+        # before touching an existing container.
+        backend_filepath_on_host = os.getenv("BACKEND_FILEPATH_ON_HOST")
+        if not backend_filepath_on_host:
+            raise RuntimeError("BACKEND_FILEPATH_ON_HOST is not set")
+        exchange_path = Path(backend_filepath_on_host).parent / "th-exchange"
+
         # Ensure there's no existing container running using the same name.
         self.__destroy_existing_container(enable_container_logs)
 
         run_parameters = {
             **self.run_parameters,
+            "environment": {EXCHANGE_ENV_VAR: DOCKER_EXCHANGE_PATH},
             "volumes": {
                 **self.run_parameters["volumes"],
+                exchange_path: {"bind": DOCKER_EXCHANGE_PATH, "mode": "rw"},
                 **self.__optional_volumes(apps_dir),
             },
         }
