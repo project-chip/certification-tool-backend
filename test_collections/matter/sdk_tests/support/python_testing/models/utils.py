@@ -51,6 +51,7 @@ from ...yaml_tests import YAML_PARAMETER_NAMES
 from ..runner_options import (
     describe_invalid_test_parameters,
     parse_runner_options,
+    strip_runner_help_preamble,
     yaml_only_parameters,
 )
 
@@ -273,7 +274,7 @@ def read_runner_help(sdk_container: SDKContainer) -> str | None:
     if exec_result.exit_code != 0 or not isinstance(output, (bytes, str)):
         return None
     text = output.decode(errors="replace") if isinstance(output, bytes) else output
-    return text or None
+    return strip_runner_help_preamble(text) or None
 
 
 def read_runner_options(sdk_container: SDKContainer) -> set[str] | None:
