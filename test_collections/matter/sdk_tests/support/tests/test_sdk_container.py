@@ -17,6 +17,7 @@
 # type: ignore
 # Ignore mypy type check for this file
 
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -27,6 +28,14 @@ from app.tests.utils.docker import make_fake_container
 from test_collections.matter.config import matter_settings
 
 from ..exec_run_in_container import ExecResultExtended
+
+
+@pytest.fixture(autouse=True)
+def th_started_with_start_sh(monkeypatch) -> None:
+    # Set by scripts/start.sh on the TH, and required to start the SDK container
+    monkeypatch.setenv(
+        "BACKEND_FILEPATH_ON_HOST", "/home/anyone/certification-tool/backend"
+    )
 
 
 @pytest.mark.asyncio
@@ -44,8 +53,21 @@ async def test_start(real_sdk_container) -> None:  # noqa
     ) as mock_create_container:
         await real_sdk_container.start()
 
+    # Literal values on purpose: the exchange folder is the contract with the tests
+    # running in the container (host side follows the install directory).
+    expected_run_parameters = {
+        **real_sdk_container.run_parameters,
+        "environment": {"TH_EXCHANGE_DIR": "/var/th-exchange"},
+        "volumes": {
+            **real_sdk_container.run_parameters["volumes"],
+            Path("/home/anyone/certification-tool/th-exchange"): {
+                "bind": "/var/th-exchange",
+                "mode": "rw",
+            },
+        },
+    }
     mock_create_container.assert_called_once_with(
-        docker_image, real_sdk_container.run_parameters, enable_container_logs=None
+        docker_image, expected_run_parameters, enable_container_logs=None
     )
     assert real_sdk_container._SDKContainer__container is not None
 
@@ -288,3 +310,31 @@ async def test_start_mounts_apps_dir_read_only(real_sdk_container) -> None:  # n
 
     # clean up:
     real_sdk_container._SDKContainer__container = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend_filepath_on_host", [None, ""])
+async def test_start_fails_without_backend_filepath_on_host(
+    real_sdk_container,  # noqa
+    monkeypatch,
+    backend_filepath_on_host,
+) -> None:
+    # docker compose passes a blank value, not a missing one, when it isn't exported
+    if backend_filepath_on_host is None:
+        monkeypatch.delenv("BACKEND_FILEPATH_ON_HOST")
+    else:
+        monkeypatch.setenv("BACKEND_FILEPATH_ON_HOST", backend_filepath_on_host)
+
+    with mock.patch.object(
+        target=real_sdk_container, attribute="is_running", return_value=False
+    ), mock.patch.object(
+        target=container_manager, attribute="get_container", return_value=None
+    ) as mock_get_container, mock.patch.object(
+        target=container_manager, attribute="create_container"
+    ) as mock_create_container:
+        with pytest.raises(RuntimeError, match="BACKEND_FILEPATH_ON_HOST"):
+            await real_sdk_container.start()
+
+    # It fails before touching an existing container or creating a new one
+    mock_get_container.assert_not_called()
+    mock_create_container.assert_not_called()

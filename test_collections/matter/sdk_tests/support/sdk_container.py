@@ -15,6 +15,7 @@
 #
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
@@ -39,6 +40,11 @@ from .wifi_container import WIFI_FIXTURE_ROOT
 # Trace mount
 LOCAL_LOGS_PATH = Path("/var/tmp")
 DOCKER_LOGS_PATH = "/logs"
+
+# Exchange folder: created by scripts/start.sh, to pass files in and out of the tests.
+DOCKER_EXCHANGE_PATH = "/var/th-exchange"
+# Lets tests detect they run in the TH and find the folder.
+EXCHANGE_ENV_VAR = "TH_EXCHANGE_DIR"
 
 # PAA Cert mount
 LOCAL_PAA_CERTS_PATH = Path("/var/paa-root-certs")
@@ -212,13 +218,22 @@ class SDKContainer(metaclass=Singleton):
             )
             return
 
+        # Set by scripts/start.sh (blank, not missing, in docker compose). Checked
+        # before touching an existing container.
+        backend_filepath_on_host = os.getenv("BACKEND_FILEPATH_ON_HOST")
+        if not backend_filepath_on_host:
+            raise RuntimeError("BACKEND_FILEPATH_ON_HOST is not set")
+        exchange_path = Path(backend_filepath_on_host).parent / "th-exchange"
+
         # Ensure there's no existing container running using the same name.
         self.__destroy_existing_container(enable_container_logs)
 
         run_parameters = {
             **self.run_parameters,
+            "environment": {EXCHANGE_ENV_VAR: DOCKER_EXCHANGE_PATH},
             "volumes": {
                 **self.run_parameters["volumes"],
+                exchange_path: {"bind": DOCKER_EXCHANGE_PATH, "mode": "rw"},
                 **self.__optional_volumes(apps_dir),
             },
         }
