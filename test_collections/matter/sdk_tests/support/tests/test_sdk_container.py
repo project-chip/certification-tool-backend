@@ -17,6 +17,8 @@
 # type: ignore
 # Ignore mypy type check for this file
 
+import os
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -291,12 +293,61 @@ async def test_start_mounts_apps_dir_read_only(real_sdk_container) -> None:  # n
     real_sdk_container._SDKContainer__container = None
 
 
-def test_exchange_folder_mounted_with_env_var(real_sdk_container) -> None:  # noqa
-    run_parameters = real_sdk_container.run_parameters
+def _real_sdk_container_module(real_sdk_container):  # noqa
+    # The sdk_container module is a mock at import time, so it can't be imported at the
+    # top of this file. The real one is in sys.modules while the fixture is active.
+    return sys.modules[type(real_sdk_container).__module__]
+
+
+def test_exchange_run_parameters_follow_the_install_directory(
+    real_sdk_container,  # noqa
+) -> None:
+    real_module = _real_sdk_container_module(real_sdk_container)
 
     # Literal values on purpose: they are the contract with the tests running in the
-    # container, and the sdk_container module is replaced by a mock at import time.
-    assert run_parameters["volumes"][
-        Path("/home/ubuntu/certification-tool/th-exchange")
-    ] == {"bind": "/var/th-exchange", "mode": "rw"}
-    assert run_parameters["environment"] == {"TH_EXCHANGE_DIR": "/var/th-exchange"}
+    # container. Any user name works: the folder is next to the backend folder.
+    assert real_module.exchange_run_parameters(
+        "/home/anyone/certification-tool/backend"
+    ) == {
+        "volumes": {
+            Path("/home/anyone/certification-tool/th-exchange"): {
+                "bind": "/var/th-exchange",
+                "mode": "rw",
+            }
+        },
+        "environment": {"TH_EXCHANGE_DIR": "/var/th-exchange"},
+    }
+
+
+@pytest.mark.parametrize("backend_filepath_on_host", [None, ""])
+def test_exchange_not_mounted_when_host_path_is_unknown(
+    real_sdk_container,  # noqa
+    backend_filepath_on_host,
+) -> None:
+    real_module = _real_sdk_container_module(real_sdk_container)
+
+    # No guessing: a wrong guess would make Docker create a folder on the host
+    assert real_module.exchange_host_path(backend_filepath_on_host) is None
+    assert real_module.exchange_run_parameters(backend_filepath_on_host) == {
+        "volumes": {},
+        "environment": {},
+    }
+
+
+def test_exchange_run_parameters_are_used_by_the_container(
+    real_sdk_container,  # noqa
+) -> None:
+    real_module = _real_sdk_container_module(real_sdk_container)
+    expected = real_module.exchange_run_parameters(
+        os.getenv("BACKEND_FILEPATH_ON_HOST")
+    )
+    run_parameters = real_sdk_container.run_parameters
+
+    # Holds whether or not the environment running the tests sets the variable
+    exchange_volumes = {
+        path: mount
+        for path, mount in run_parameters["volumes"].items()
+        if mount["bind"] == "/var/th-exchange"
+    }
+    assert exchange_volumes == expected["volumes"]
+    assert run_parameters["environment"] == expected["environment"]
