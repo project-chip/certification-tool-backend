@@ -262,26 +262,11 @@ class InvalidTestParametersError(Exception):
 
 
 def read_runner_help(sdk_container: SDKContainer) -> str | None:
-    """The full --help text of the SDK test runner (no side effects).
+    """The --help text of the SDK test runner, read once (no side effects).
 
-    Blocking: it runs a command in the SDK container. Returns None if it cannot be
-    read.
-    """
-    exec_result = sdk_container.send_command(
-        "--help", prefix=f"{EXECUTABLE} {RUNNER_CLASS_PATH}"
-    )
-    output = exec_result.output
-    if exec_result.exit_code != 0 or not isinstance(output, (bytes, str)):
-        return None
-    text = output.decode(errors="replace") if isinstance(output, bytes) else output
-    return strip_runner_help_preamble(text) or None
-
-
-def read_runner_options(sdk_container: SDKContainer) -> set[str] | None:
-    """Options the SDK test runner accepts, read from its --help (no side effects).
-
-    Blocking: it runs a command in the SDK container. Returns None if they cannot be
-    determined.
+    Both the option names and their descriptions come from this text, so callers
+    that need both must not read it twice. Blocking: it runs a command in the SDK
+    container. Returns None if it cannot be read or lists no options.
     """
     exec_result = sdk_container.send_command(
         "--help", prefix=f"{EXECUTABLE} {RUNNER_CLASS_PATH}"
@@ -290,14 +275,24 @@ def read_runner_options(sdk_container: SDKContainer) -> set[str] | None:
     help_text = (
         output.decode(errors="replace") if isinstance(output, bytes) else str(output)
     )
-    runner_options = parse_runner_options(help_text)
-    if exec_result.exit_code != 0 or not runner_options:
+    help_text = strip_runner_help_preamble(help_text)
+    if exec_result.exit_code != 0 or not parse_runner_options(help_text):
         logger.warning(
             "Could not read the SDK test runner options"
             f" (exit code: {exec_result.exit_code})"
         )
         return None
-    return runner_options
+    return help_text
+
+
+def read_runner_options(sdk_container: SDKContainer) -> set[str] | None:
+    """Options the SDK test runner accepts, read from its --help (no side effects).
+
+    Blocking: it runs a command in the SDK container. Returns None if they cannot be
+    determined.
+    """
+    help_text = read_runner_help(sdk_container)
+    return parse_runner_options(help_text) if help_text else None
 
 
 async def validate_test_parameters(
