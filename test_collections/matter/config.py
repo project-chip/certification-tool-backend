@@ -30,9 +30,9 @@ class MatterSettings(BaseSettings):
 
     # SDK Docker Image
     SDK_DOCKER_IMAGE: str = "connectedhomeip/chip-cert-bins"
-    SDK_DOCKER_TAG: str = "5de501020570e0d9d3fd1facd65e0775790e2b44"
+    SDK_DOCKER_TAG: str = "267e7397b18760ec305e6453cec64a3c65c179a0"
     # SDK SHA: used to fetch tests (YAML and Python) from SDK.
-    SDK_SHA: str = "5de501020570e0d9d3fd1facd65e0775790e2b44"
+    SDK_SHA: str = "267e7397b18760ec305e6453cec64a3c65c179a0"
 
     class Config:
         case_sensitive = True
