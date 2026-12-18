@@ -21,7 +21,6 @@ from unittest import mock
 import pytest
 
 from ...python_testing import test_manager
-from ...python_testing.models.utils import read_runner_help
 from ...python_testing.runner_options import (
     clear_runner_help,
     clear_runner_options,
@@ -31,7 +30,6 @@ from ...python_testing.runner_options import (
     parse_runner_options,
     save_runner_help,
     save_runner_options,
-    strip_runner_help_preamble,
     yaml_only_parameters,
 )
 
@@ -253,34 +251,3 @@ def test_load_runner_help_empty_file_is_unavailable(tmp_path: Path) -> None:
     path = tmp_path / "runner_help.txt"
     path.write_text("")
     assert load_runner_help(path) is None
-
-
-RUNNER_PREAMBLE = (
-    "Remaining args: ['--help']\n"
-    "TH-specific args: {'get-test-info': False, 'th-client-test': None}\n"
-)
-USAGE = "usage: test_harness_client.py [-h]\n\noptions:\n  -h, --help  show this\n"
-
-
-def test_strip_runner_help_preamble() -> None:
-    assert strip_runner_help_preamble(RUNNER_PREAMBLE + USAGE) == USAGE
-
-
-def test_strip_runner_help_preamble_keeps_text_without_usage() -> None:
-    assert strip_runner_help_preamble("something else\n") == "something else\n"
-
-
-def test_read_runner_help_drops_the_preamble() -> None:
-    container = mock.MagicMock()
-    container.send_command.return_value = mock.Mock(
-        output=(RUNNER_PREAMBLE + USAGE).encode(), exit_code=0
-    )
-
-    assert read_runner_help(container) == USAGE
-
-
-def test_read_runner_help_unavailable_on_failure() -> None:
-    container = mock.MagicMock()
-    container.send_command.return_value = mock.Mock(output=b"boom", exit_code=2)
-
-    assert read_runner_help(container) is None

@@ -50,17 +50,6 @@ _LONG_OPTION_PATTERN = re.compile(r"--([A-Za-z0-9][A-Za-z0-9_-]*)")
 _SUGGESTION_CUTOFF = 0.8
 
 
-def strip_runner_help_preamble(help_text: str) -> str:
-    """The --help text without what the runner prints before it.
-
-    The runner logs its parsed arguments ("Remaining args: ...", "TH-specific args:
-    ...") before the argparse usage text. If there is no usage line the text is
-    returned unchanged.
-    """
-    match = re.search(r"^usage:", help_text, flags=re.MULTILINE)
-    return help_text[match.start() :] if match else help_text
-
-
 def parse_runner_options(help_text: str) -> set[str]:
     """Long option names (without the leading dashes) listed in the runner's --help."""
     return set(_LONG_OPTION_PATTERN.findall(help_text))
