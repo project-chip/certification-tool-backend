@@ -39,6 +39,8 @@ class PythonTest(MatterTest):
     description: str
     class_name: str
     python_test_type: PythonTestType
+    # Parameters the test script reads (name, default, type), found by scanning it
+    parameters: list[dict[str, Any]] = []
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
