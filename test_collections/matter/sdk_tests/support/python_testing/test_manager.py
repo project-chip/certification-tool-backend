@@ -31,11 +31,10 @@ from .list_python_tests_classes import (
     get_command_list,
     process_test_commands_with_container,
 )
-from .models.utils import read_runner_help
+from .models.utils import read_runner_help, read_runner_options
 from .runner_options import (
     clear_runner_help,
     clear_runner_options,
-    parse_runner_options,
     save_runner_help,
     save_runner_options,
 )
@@ -95,35 +94,46 @@ def _update_module_collections(
             matter_module.__dict__[name] = collection
 
 
-async def _refresh_runner_cache(sdk_container: SDKContainer) -> None:
-    """Cache what the SDK test runner's --help says: the options it accepts (to
-    validate test parameters) and the help text itself (to show their descriptions).
+async def _refresh_runner_options(sdk_container: SDKContainer) -> None:
+    """Cache the options the SDK test runner accepts, to validate test parameters.
 
-    The --help text is read once and both caches are written from it. Never fails the
-    test file generation: if it cannot be read or a cache cannot be written, the old
-    caches are dropped so nothing from a previous SDK version is used, and validation
-    falls back to the check done when the suite starts.
+    Never fails the test file generation: if the options cannot be read or the cache
+    cannot be written, the old cache is dropped so no stale list from a previous SDK
+    version is used, and validation falls back to the check done when the suite
+    starts.
     """
     try:
-        help_text = await asyncio.to_thread(read_runner_help, sdk_container)
+        options = await asyncio.to_thread(read_runner_options, sdk_container)
     except Exception as e:
         logger.warning(f"Failed to read the SDK test runner options: {e}")
-        help_text = None
-
-    options = parse_runner_options(help_text) if help_text else None
+        options = None
 
     try:
-        if help_text and options:
+        if options:
             save_runner_options(options)
-            save_runner_help(help_text)
             logger.info(f"Cached {len(options)} SDK test runner options")
         else:
             clear_runner_options()
-            clear_runner_help()
     except OSError as e:
         logger.warning(f"Could not update the SDK test runner options cache: {e}")
-        # Make sure an older list is not used for the new SDK (both never raise).
+        # Make sure an older list is not used for the new SDK (never raises).
         clear_runner_options()
+
+
+async def _refresh_runner_help(sdk_container: SDKContainer) -> None:
+    """Cache the runner's --help text, so its option descriptions can be shown.
+
+    Best effort and informational only: never fails the test file generation, and a
+    stale text from a previous SDK version is dropped if the new one cannot be read.
+    """
+    try:
+        help_text = await asyncio.to_thread(read_runner_help, sdk_container)
+        if help_text:
+            save_runner_help(help_text)
+        else:
+            clear_runner_help()
+    except Exception as e:
+        logger.warning(f"Could not update the SDK test runner help cache: {e}")
         clear_runner_help()
 
 
@@ -140,7 +150,8 @@ async def _generate_all_test_files(
         sdk_container = SDKContainer()
         await sdk_container.start()
 
-        await _refresh_runner_cache(sdk_container)
+        await _refresh_runner_options(sdk_container)
+        await _refresh_runner_help(sdk_container)
 
         # Generate standard SDK tests
         logger.info("Generating standard SDK tests...")

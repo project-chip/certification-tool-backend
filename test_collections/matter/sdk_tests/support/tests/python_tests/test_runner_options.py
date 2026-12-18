@@ -21,7 +21,7 @@ from unittest import mock
 import pytest
 
 from ...python_testing import test_manager
-from ...python_testing.models.utils import read_runner_help, read_runner_options
+from ...python_testing.models.utils import read_runner_help
 from ...python_testing.runner_options import (
     clear_runner_help,
     clear_runner_options,
@@ -159,27 +159,21 @@ def test_describe_invalid_test_parameters_no_misleading_suggestion(name: str) ->
 
 
 @pytest.mark.asyncio
-async def test_refresh_runner_cache_reads_help_once_and_saves_both() -> None:
-    read = mock.Mock(return_value=HELP)
+async def test_refresh_runner_options_saves_options() -> None:
     with (
-        mock.patch.object(test_manager, "read_runner_help", read),
-        mock.patch.object(test_manager, "save_runner_options") as save_options,
-        mock.patch.object(test_manager, "save_runner_help") as save_help,
-        mock.patch.object(test_manager, "clear_runner_options") as clear_options,
-        mock.patch.object(test_manager, "clear_runner_help") as clear_help,
+        mock.patch.object(test_manager, "read_runner_options", return_value=OPTIONS),
+        mock.patch.object(test_manager, "save_runner_options") as save,
+        mock.patch.object(test_manager, "clear_runner_options") as clear,
     ):
-        await test_manager._refresh_runner_cache(mock.MagicMock())
+        await test_manager._refresh_runner_options(mock.MagicMock())
 
-    read.assert_called_once()  # a single --help for both caches
-    save_options.assert_called_once_with(OPTIONS)
-    save_help.assert_called_once_with(HELP)
-    clear_options.assert_not_called()
-    clear_help.assert_not_called()
+    save.assert_called_once_with(OPTIONS)
+    clear.assert_not_called()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", [None, RuntimeError("docker down")])
-async def test_refresh_runner_cache_drops_stale_caches_when_unreadable(
+async def test_refresh_runner_options_drops_stale_cache_when_unreadable(
     failure,
 ) -> None:
     read = (
@@ -188,40 +182,33 @@ async def test_refresh_runner_cache_drops_stale_caches_when_unreadable(
         else mock.Mock(side_effect=failure)
     )
     with (
-        mock.patch.object(test_manager, "read_runner_help", read),
-        mock.patch.object(test_manager, "save_runner_options") as save_options,
-        mock.patch.object(test_manager, "save_runner_help") as save_help,
-        mock.patch.object(test_manager, "clear_runner_options") as clear_options,
-        mock.patch.object(test_manager, "clear_runner_help") as clear_help,
+        mock.patch.object(test_manager, "read_runner_options", read),
+        mock.patch.object(test_manager, "save_runner_options") as save,
+        mock.patch.object(test_manager, "clear_runner_options") as clear,
     ):
         # Must not raise: it should never break the test file generation.
-        await test_manager._refresh_runner_cache(mock.MagicMock())
+        await test_manager._refresh_runner_options(mock.MagicMock())
 
-    save_options.assert_not_called()
-    save_help.assert_not_called()
-    clear_options.assert_called_once_with()
-    clear_help.assert_called_once_with()
+    save.assert_not_called()
+    clear.assert_called_once_with()
 
 
 @pytest.mark.asyncio
-async def test_refresh_runner_cache_survives_cache_write_failure() -> None:
+async def test_refresh_runner_options_survives_cache_write_failure() -> None:
     """A read-only cache location must not abort the test file generation."""
     with (
-        mock.patch.object(test_manager, "read_runner_help", return_value=HELP),
+        mock.patch.object(test_manager, "read_runner_options", return_value=OPTIONS),
         mock.patch.object(
             test_manager,
             "save_runner_options",
             side_effect=PermissionError("read-only"),
         ),
-        mock.patch.object(test_manager, "save_runner_help"),
-        mock.patch.object(test_manager, "clear_runner_options") as clear_options,
-        mock.patch.object(test_manager, "clear_runner_help") as clear_help,
+        mock.patch.object(test_manager, "clear_runner_options") as clear,
     ):
-        await test_manager._refresh_runner_cache(mock.MagicMock())
+        await test_manager._refresh_runner_options(mock.MagicMock())
 
-    # The previous caches are dropped so nothing from an older SDK is used.
-    clear_options.assert_called_once_with()
-    clear_help.assert_called_once_with()
+    # The previous cache is dropped so a list from an older SDK is never used.
+    clear.assert_called_once_with()
 
 
 def test_yaml_only_parameters() -> None:
@@ -297,20 +284,3 @@ def test_read_runner_help_unavailable_on_failure() -> None:
     container.send_command.return_value = mock.Mock(output=b"boom", exit_code=2)
 
     assert read_runner_help(container) is None
-
-
-def test_read_runner_options_is_derived_from_a_single_help_read() -> None:
-    container = mock.MagicMock()
-    container.send_command.return_value = mock.Mock(
-        output=(RUNNER_PREAMBLE + HELP).encode(), exit_code=0
-    )
-
-    assert read_runner_options(container) == OPTIONS
-    container.send_command.assert_called_once()
-
-
-def test_read_runner_options_unavailable_without_options() -> None:
-    container = mock.MagicMock()
-    container.send_command.return_value = mock.Mock(output=b"no options", exit_code=0)
-
-    assert read_runner_options(container) is None
