@@ -36,9 +36,6 @@ from app.test_engine.logger import test_engine_logger as logger
 
 SDK_TESTS_PATH = Path(__file__).parent.parent.parent
 RUNNER_OPTIONS_FILE = SDK_TESTS_PATH / "runner_options.json"
-# The runner's full --help text (with the descriptions of the options), cached next to
-# the option names. Informational only: nothing is validated against it.
-RUNNER_HELP_FILE = SDK_TESTS_PATH / "runner_help.txt"
 
 # Long option names (e.g. "--int-arg") as printed by the runner's --help.
 _LONG_OPTION_PATTERN = re.compile(r"--([A-Za-z0-9][A-Za-z0-9_-]*)")
@@ -57,33 +54,6 @@ def parse_runner_options(help_text: str) -> set[str]:
 
 def save_runner_options(options: set[str], path: Path = RUNNER_OPTIONS_FILE) -> None:
     path.write_text(json.dumps(sorted(options), indent=2))
-
-
-def save_runner_help(help_text: str, path: Path = RUNNER_HELP_FILE) -> None:
-    path.write_text(help_text)
-
-
-def load_runner_help(path: Path = RUNNER_HELP_FILE) -> str | None:
-    """Cached --help text of the runner, or None if unavailable. Never raises."""
-    try:
-        return path.read_text() or None
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as error:
-        logger.warning(f"Could not read the SDK runner help from {path}: {error}")
-        return None
-
-
-def clear_runner_help(path: Path = RUNNER_HELP_FILE) -> None:
-    """Drop the cached help text. Never raises."""
-    try:
-        path.unlink(missing_ok=True)
-    except OSError as error:
-        logger.warning(f"Could not delete the SDK runner help {path}: {error}")
-        try:
-            path.write_text("")
-        except OSError:
-            logger.warning(f"Could not empty the SDK runner help {path}")
 
 
 def clear_runner_options(path: Path = RUNNER_OPTIONS_FILE) -> None:

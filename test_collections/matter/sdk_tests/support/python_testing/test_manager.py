@@ -31,13 +31,8 @@ from .list_python_tests_classes import (
     get_command_list,
     process_test_commands_with_container,
 )
-from .models.utils import read_runner_help, read_runner_options
-from .runner_options import (
-    clear_runner_help,
-    clear_runner_options,
-    save_runner_help,
-    save_runner_options,
-)
+from .models.utils import read_runner_options
+from .runner_options import clear_runner_options, save_runner_options
 from .sdk_python_tests import (
     _create_custom_python_test_collection,
     sdk_mandatory_python_test_collection,
@@ -120,23 +115,6 @@ async def _refresh_runner_options(sdk_container: SDKContainer) -> None:
         clear_runner_options()
 
 
-async def _refresh_runner_help(sdk_container: SDKContainer) -> None:
-    """Cache the runner's --help text, so its option descriptions can be shown.
-
-    Best effort and informational only: never fails the test file generation, and a
-    stale text from a previous SDK version is dropped if the new one cannot be read.
-    """
-    try:
-        help_text = await asyncio.to_thread(read_runner_help, sdk_container)
-        if help_text:
-            save_runner_help(help_text)
-        else:
-            clear_runner_help()
-    except Exception as e:
-        logger.warning(f"Could not update the SDK test runner help cache: {e}")
-        clear_runner_help()
-
-
 async def _generate_all_test_files(
     script_errors: Optional[list[ScriptError]] = None,
 ) -> None:
@@ -151,7 +129,6 @@ async def _generate_all_test_files(
         await sdk_container.start()
 
         await _refresh_runner_options(sdk_container)
-        await _refresh_runner_help(sdk_container)
 
         # Generate standard SDK tests
         logger.info("Generating standard SDK tests...")

@@ -113,6 +113,3 @@ class RunnerOptions(BaseModel):
     available: bool
     # Long option names without the leading dashes, sorted. Empty if not available.
     options: list[str] = []
-    # The runner's full --help text, with the description of each option. None if it
-    # is not cached; it is informational and independent of `available`.
-    help: Optional[str] = None

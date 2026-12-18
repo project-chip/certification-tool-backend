@@ -260,22 +260,6 @@ class InvalidTestParametersError(Exception):
     """Raised when test_parameters contain options the SDK test runner rejects."""
 
 
-def read_runner_help(sdk_container: SDKContainer) -> str | None:
-    """The full --help text of the SDK test runner (no side effects).
-
-    Blocking: it runs a command in the SDK container. Returns None if it cannot be
-    read.
-    """
-    exec_result = sdk_container.send_command(
-        "--help", prefix=f"{EXECUTABLE} {RUNNER_CLASS_PATH}"
-    )
-    output = exec_result.output
-    if exec_result.exit_code != 0 or not isinstance(output, (bytes, str)):
-        return None
-    text = output.decode(errors="replace") if isinstance(output, bytes) else output
-    return text or None
-
-
 def read_runner_options(sdk_container: SDKContainer) -> set[str] | None:
     """Options the SDK test runner accepts, read from its --help (no side effects).
 

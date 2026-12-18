@@ -22,13 +22,10 @@ import pytest
 
 from ...python_testing import test_manager
 from ...python_testing.runner_options import (
-    clear_runner_help,
     clear_runner_options,
     describe_invalid_test_parameters,
-    load_runner_help,
     load_runner_options,
     parse_runner_options,
-    save_runner_help,
     save_runner_options,
     yaml_only_parameters,
 )
@@ -233,21 +230,3 @@ def test_describe_invalid_test_parameters_ignores_yaml_parameters() -> None:
     assert message is not None
     assert "'--verbosity'" in message
     assert "'--endpoint'" not in message
-
-
-def test_runner_help_round_trip_and_clear(tmp_path: Path) -> None:
-    path = tmp_path / "runner_help.txt"
-    assert load_runner_help(path) is None  # missing
-
-    save_runner_help("--timeout  seconds to wait", path)
-    assert load_runner_help(path) == "--timeout  seconds to wait"
-
-    clear_runner_help(path)
-    clear_runner_help(path)  # already gone: must not fail
-    assert load_runner_help(path) is None
-
-
-def test_load_runner_help_empty_file_is_unavailable(tmp_path: Path) -> None:
-    path = tmp_path / "runner_help.txt"
-    path.write_text("")
-    assert load_runner_help(path) is None

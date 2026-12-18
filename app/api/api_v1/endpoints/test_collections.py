@@ -25,7 +25,6 @@ from app.test_engine import TEST_ENGINE_BUSY_MESSAGE
 from app.test_engine.test_runner import TestRunner
 from app.test_engine.test_script_manager import test_script_manager
 from test_collections.matter.sdk_tests.support.python_testing.runner_options import (
-    load_runner_help,
     load_runner_options,
 )
 
@@ -57,10 +56,9 @@ def read_runner_options() -> Any:
     tests are then not validated when a test run is created.
     """
     options = load_runner_options()
-    help_text = load_runner_help()
     if options is None:
-        return {"available": False, "options": [], "help": help_text}
-    return {"available": True, "options": sorted(options), "help": help_text}
+        return {"available": False, "options": []}
+    return {"available": True, "options": sorted(options)}
 
 
 @router.post("/rescan", response_model=TestCollections)
