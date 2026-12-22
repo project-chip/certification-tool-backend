@@ -34,6 +34,11 @@ from app.test_engine.models.test_case import infer_parameter_type
 # self.matter_test_config.global_test_params).
 USER_PARAMS_NAMES = ("user_params", "global_test_params")
 
+# Parameters with these prefixes are switches of the SDK's own CI (e.g.
+# "ci_only_linux_skip_ota_cluster_disallowed_for_certification"), not something to set in
+# a certification run, so they are not listed.
+IGNORED_PARAMETER_PREFIXES = ("ci_only_",)
+
 _ModuleCache = dict[Path, Optional[ast.Module]]
 
 
@@ -60,6 +65,8 @@ def scan_test_parameters_cached(
     parameters: dict[str, Any] = {}
     for class_def in _class_with_bases(script_file, class_name, module_cache, set()):
         for name, default in _user_param_reads(class_def):
+            if name.startswith(IGNORED_PARAMETER_PREFIXES):
+                continue
             # Keep the first default that is not None, since a later read may omit it
             if name not in parameters or parameters[name] is None:
                 parameters[name] = default

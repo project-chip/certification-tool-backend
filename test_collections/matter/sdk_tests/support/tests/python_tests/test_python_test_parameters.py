@@ -165,3 +165,15 @@ def test_parser_attaches_parameters_and_declaration_exposes_them(
     )
     exposed = declaration.as_dict()["parameters"]
     assert {"name": "PIXIT.FLAG", "default": False, "type": "bool"} in exposed
+
+
+def test_scan_leaves_out_ci_only_parameters(tmp_path: Path) -> None:
+    script = tmp_path / "TC_Ci.py"
+    script.write_text(
+        "class TC_Ci:\n"
+        "    def f(self):\n"
+        "        self.user_params.get('ci_only_linux_skip_ota', False)\n"
+        "        self.user_params.get('PIXIT.REAL', 1)\n"
+    )
+
+    assert [p["name"] for p in scan_test_parameters(script, "TC_Ci")] == ["PIXIT.REAL"]
