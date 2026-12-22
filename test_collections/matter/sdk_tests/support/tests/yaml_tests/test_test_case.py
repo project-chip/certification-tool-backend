@@ -445,3 +445,21 @@ def test_yaml_test_case_class_test_parameters_info() -> None:
         {"name": "typed", "default": 305419896, "type": "node_id"},
         {"name": "typed_without_default", "default": None, "type": "char_string"},
     ]
+
+
+def test_yaml_test_case_class_test_parameters_info_leaves_out_node_id_and_cluster() -> (
+    None
+):
+    """nodeId and cluster are in the YAML config but the runner ignores them as test
+    parameters, so they are not listed as parameters a user can set."""
+
+    test = yaml_test_instance(
+        config={"nodeId": 0x12344321, "cluster": "Access Control", "endpoint": 0}
+    )
+    case_class: Type[YamlTestCase] = YamlTestCase.class_factory(
+        test=test, yaml_version="version"
+    )
+
+    assert case_class.test_parameters_info() == [
+        {"name": "endpoint", "default": 0, "type": "int"}
+    ]

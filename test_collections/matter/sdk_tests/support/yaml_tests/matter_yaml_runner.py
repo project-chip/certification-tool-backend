@@ -43,6 +43,7 @@ from app.test_engine.logger import test_engine_logger as logger
 from test_collections.matter.config import matter_settings
 
 from ..chip.chip_server import ChipServer, ChipServerType
+from ..constants import YAML_NON_OVERRIDABLE_PARAMETERS
 from ..paths import SDK_CHECKOUT_PATH
 from ..pics import PICS_FILE_PATH, set_pics_command
 
@@ -249,7 +250,7 @@ class MatterYAMLRunner(metaclass=Singleton):
                     # We are not considering nodeId and cluster for test parameters
                     # skipping nodeID, as it is passed separately
                     # skipping cluster, as we don't allow to override this
-                    if key != "nodeId" and key != "cluster"
+                    if key not in YAML_NON_OVERRIDABLE_PARAMETERS
                 }
             )
 
