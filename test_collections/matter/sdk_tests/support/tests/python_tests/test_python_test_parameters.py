@@ -177,3 +177,42 @@ def test_scan_leaves_out_ci_only_parameters(tmp_path: Path) -> None:
     )
 
     assert [p["name"] for p in scan_test_parameters(script, "TC_Ci")] == ["PIXIT.REAL"]
+
+
+def test_scan_follows_package_imports_aliases_and_constant_defaults(
+    tmp_path: Path,
+) -> None:
+    """A base class imported from a package folder, a local alias of the parameters
+    (`params = getattr(self, "user_params", {}) or {}`), and a default that is a
+    module constant, as in the COMPRO tests."""
+    package = tmp_path / "sdk" / "support_modules"
+    package.mkdir(parents=True)
+    (package / "base.py").write_text(
+        "DEFAULT_TIMEOUT = 150\n"
+        "class Base:\n"
+        "    def f(self):\n"
+        "        params = getattr(self, 'user_params', {}) or {}\n"
+        "        int(params.get('ed_discriminator', 3841))\n"
+        "        params.get('ed_app_path')\n"
+        "        params.get('timeout', DEFAULT_TIMEOUT)\n"
+    )
+    script = tmp_path / "sdk" / "TC_Pkg.py"
+    script.write_text(
+        "from support_modules.base import Base\n"
+        "class TC_Pkg(Base):\n"
+        "    def g(self):\n"
+        "        cfg = self.matter_test_config.global_test_params\n"
+        "        cfg.get('direct', True)\n"
+        "        getattr(self, 'user_params', {}).get('chained', 'x')\n"
+        "        other.get('not_a_parameter', 1)\n"
+    )
+
+    parameters = {p["name"]: p for p in scan_test_parameters(script, "TC_Pkg")}
+
+    assert parameters["ed_discriminator"]["default"] == 3841
+    assert parameters["ed_discriminator"]["type"] == "int"
+    assert parameters["ed_app_path"]["default"] is None
+    assert parameters["timeout"]["default"] == 150
+    assert parameters["direct"]["type"] == "bool"
+    assert parameters["chained"]["default"] == "x"
+    assert "not_a_parameter" not in parameters
