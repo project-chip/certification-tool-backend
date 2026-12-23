@@ -463,3 +463,27 @@ def test_yaml_test_case_class_test_parameters_info_leaves_out_node_id_and_cluste
     assert case_class.test_parameters_info() == [
         {"name": "endpoint", "default": 0, "type": "int"}
     ]
+
+
+def test_yaml_test_case_class_test_parameters_info_publishes_only_json_safe_defaults() -> (
+    None
+):
+    """A nan or inf default cannot be sent as JSON and would fail the whole test
+    collections response, so it is published as an unknown default."""
+
+    test = yaml_test_instance(
+        config={
+            "ratio": float("inf"),
+            "typed": {"type": "float", "defaultValue": float("nan")},
+            "finite": 0.5,
+        }
+    )
+    case_class: Type[YamlTestCase] = YamlTestCase.class_factory(
+        test=test, yaml_version="version"
+    )
+
+    assert case_class.test_parameters_info() == [
+        {"name": "ratio", "default": None, "type": None},
+        {"name": "typed", "default": None, "type": "float"},
+        {"name": "finite", "default": 0.5, "type": "float"},
+    ]

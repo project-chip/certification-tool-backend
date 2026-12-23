@@ -17,6 +17,7 @@
 # Ignore flake8 check for this file
 import json
 from pathlib import Path
+from typing import Any
 
 from ...python_testing.models.python_test_parameters import scan_test_parameters
 from ...python_testing.models.python_test_parser import parse_python_script
@@ -216,3 +217,120 @@ def test_scan_follows_package_imports_aliases_and_constant_defaults(
     assert parameters["direct"]["type"] == "bool"
     assert parameters["chained"]["default"] == "x"
     assert "not_a_parameter" not in parameters
+
+
+def _scan(tmp_path: Path, source: str, name: str = "TC_T") -> dict[str, Any]:
+    script = tmp_path / "sdk" / f"{name}.py"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(source)
+    return {p["name"]: p["default"] for p in scan_test_parameters(script, name)}
+
+
+def test_scan_does_not_publish_non_finite_defaults(tmp_path: Path) -> None:
+    """nan and inf cannot be sent as JSON, so one such default would fail the whole
+    test collections response. They are reported as an unknown default."""
+    parameters = _scan(
+        tmp_path,
+        "class TC_T:\n"
+        "    def f(self):\n"
+        "        self.user_params.get('inf', 1e999)\n"
+        "        self.user_params.get('nested', [1.5, 1e999])\n"
+        "        self.user_params.get('finite', 1.5)\n",
+    )
+
+    assert parameters == {"inf": None, "nested": None, "finite": 1.5}
+
+
+def test_scan_follows_relative_and_aliased_imports(tmp_path: Path) -> None:
+    sdk = tmp_path / "sdk"
+    sdk.mkdir()
+    (sdk / "base.py").write_text(
+        "class Base:\n    def f(self):\n        self.user_params.get('base_param', 7)\n"
+    )
+    (sdk / "TC_Rel.py").write_text(
+        "from .base import Base\nclass TC_Rel(Base):\n    pass\n"
+    )
+    (sdk / "TC_Alias.py").write_text(
+        "from base import Base as B\nclass TC_Alias(B):\n    pass\n"
+    )
+
+    for name in ("TC_Rel", "TC_Alias"):
+        found = scan_test_parameters(sdk / f"{name}.py", name)
+        assert [p["name"] for p in found] == ["base_param"], name
+
+
+def test_scan_looks_in_custom_before_sdk_like_the_runner(tmp_path: Path) -> None:
+    """A side-loaded helper in custom/ shadows the SDK helper of the same name, and a
+    custom test can import a helper that only exists in sdk/."""
+    (tmp_path / "custom").mkdir()
+    (tmp_path / "sdk").mkdir()
+    (tmp_path / "sdk" / "helpers.py").write_text(
+        "class Base:\n    def f(self):\n        self.user_params.get('sdk_param', 1)\n"
+    )
+    (tmp_path / "custom" / "helpers.py").write_text(
+        "class Base:\n    def f(self):\n        self.user_params.get('custom_param', 2)\n"
+    )
+    (tmp_path / "sdk" / "only_sdk.py").write_text(
+        "class SdkOnly:\n    def f(self):\n        self.user_params.get('only_sdk', 3)\n"
+    )
+    (tmp_path / "sdk" / "TC_A.py").write_text(
+        "from helpers import Base\nclass TC_A(Base):\n    pass\n"
+    )
+    (tmp_path / "custom" / "TC_B.py").write_text(
+        "from only_sdk import SdkOnly\nclass TC_B(SdkOnly):\n    pass\n"
+    )
+
+    shadowed = scan_test_parameters(tmp_path / "sdk" / "TC_A.py", "TC_A")
+    custom_test = scan_test_parameters(tmp_path / "custom" / "TC_B.py", "TC_B")
+
+    assert [p["name"] for p in shadowed] == ["custom_param"]
+    assert [p["name"] for p in custom_test] == ["only_sdk"]
+
+
+def test_scan_keeps_aliases_and_constants_within_their_method(tmp_path: Path) -> None:
+    parameters = _scan(
+        tmp_path,
+        "LIMIT = 5\n"
+        "TIMEOUT = 150\n"
+        "TIMEOUT_REBOUND = 1\n"
+        "TIMEOUT_REBOUND = compute()\n"
+        "class TC_T:\n"
+        "    def reads(self):\n"
+        "        params = self.user_params\n"
+        "        params.get('real', 1)\n"
+        "    def ordinary(self):\n"
+        "        params = {'ordinary': 1}\n"
+        "        params.get('ordinary')\n"
+        "    def rebound(self):\n"
+        "        params = self.user_params\n"
+        "        params = {}\n"
+        "        params.get('rebound')\n"
+        "    def shadowed(self):\n"
+        "        TIMEOUT = compute()\n"
+        "        self.user_params.get('shadowed', TIMEOUT)\n"
+        "    def unshadowed(self):\n"
+        "        self.user_params.get('unshadowed', LIMIT)\n"
+        "    def rebound_at_module_level(self):\n"
+        "        self.user_params.get('module_rebound', TIMEOUT_REBOUND)\n",
+    )
+
+    assert parameters == {
+        "real": 1,
+        "shadowed": None,
+        "unshadowed": 5,
+        "module_rebound": None,
+    }
+
+
+def test_scan_chained_comparison_uses_the_operand_before_in(tmp_path: Path) -> None:
+    parameters = _scan(
+        tmp_path,
+        "class TC_T:\n"
+        "    def f(self, key):\n"
+        "        if 'a' == key in self.user_params:\n"
+        "            pass\n"
+        "        if 'b' in self.user_params:\n"
+        "            pass\n",
+    )
+
+    assert list(parameters) == ["b"]

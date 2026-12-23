@@ -19,7 +19,12 @@ from unittest.mock import MagicMock, PropertyMock
 
 from app.default_environment_config import default_environment_config
 from app.models import TestCaseExecution
-from app.test_engine.models.test_case import TestCase, TestStateEnum, TestStep
+from app.test_engine.models.test_case import (
+    TestCase,
+    TestStateEnum,
+    TestStep,
+    json_safe_default,
+)
 
 TEST_PARAMETER_NAME_1 = "param1"
 TEST_PARAMETER_NAME_2 = "param2"
@@ -183,3 +188,20 @@ def test_test_parameters_info_empty_by_default() -> None:
         pass
 
     assert TestCaseWithoutParameters.test_parameters_info() == []
+
+
+def test_json_safe_default_keeps_json_values_and_drops_the_rest() -> None:
+    assert json_safe_default(None) is None
+    assert json_safe_default(False) is False
+    assert json_safe_default(3) == 3
+    assert json_safe_default(0.5) == 0.5
+    assert json_safe_default("a") == "a"
+    assert json_safe_default({"a": [1, 2.5]}) == {"a": [1, 2.5]}
+    # nan and inf cannot be sent as JSON, also when nested
+    assert json_safe_default(float("nan")) is None
+    assert json_safe_default(float("inf")) is None
+    assert json_safe_default([1, float("inf")]) is None
+    assert json_safe_default({"a": float("-inf")}) is None
+    # Types JSON has no form for
+    assert json_safe_default(b"bytes") is None
+    assert json_safe_default({1: "non-string key"}) is None

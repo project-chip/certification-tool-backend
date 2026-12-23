@@ -17,14 +17,18 @@
 
 The SDK tests read their parameters at run time, with calls such as
 `self.user_params.get("PIXIT.FOO", False)`, and declare them nowhere. This module
-finds those reads statically, in the test class and in the classes it inherits from
-when they are in the same file or in a sibling module of the same folder.
+finds those reads statically, in the test class and in the classes it inherits from.
+Base classes are looked up in the same file, and in the folders the SDK runner imports
+from, in its order (`custom/` before `sdk/`), so a side-loaded helper that shadows an SDK
+one is the one scanned.
 
 It cannot see keys that are built dynamically, or reads that happen in code outside
 those classes, so the result is a list of known parameters, not a complete contract.
 """
 
 import ast
+import math
+from collections import Counter
 from pathlib import Path
 from typing import Any, Optional
 
@@ -40,6 +44,7 @@ USER_PARAMS_NAMES = ("user_params", "global_test_params")
 IGNORED_PARAMETER_PREFIXES = ("ci_only_",)
 
 _ModuleCache = dict[Path, Optional[ast.Module]]
+_FunctionNode = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 
 def scan_test_parameters(script_file: Path, class_name: str) -> list[dict[str, Any]]:
@@ -51,8 +56,8 @@ def scan_test_parameters(script_file: Path, class_name: str) -> list[dict[str, A
 
     Returns:
         list[dict]: One entry per parameter, sorted by name, each with a name, a
-        default (None when none is given or it is not a literal) and a type (None
-        when it cannot be inferred from the default). Empty when the script or
+        default (None when none is given or it is not a finite literal) and a type
+        (None when it cannot be inferred from the default). Empty when the script or
         class cannot be found or parsed.
     """
     return scan_test_parameters_cached(script_file, class_name, {})
@@ -63,8 +68,9 @@ def scan_test_parameters_cached(
 ) -> list[dict[str, Any]]:
     """Same as scan_test_parameters, sharing parsed modules through module_cache."""
     parameters: dict[str, Any] = {}
+    search_folders = _search_folders(script_file)
     classes = _class_with_bases(
-        script_file, class_name, module_cache, set(), script_file.parent
+        script_file, class_name, module_cache, set(), search_folders
     )
     for class_def, module in classes:
         constants = _module_constants(module)
@@ -81,6 +87,17 @@ def scan_test_parameters_cached(
     ]
 
 
+def _search_folders(script_file: Path) -> list[Path]:
+    """The folders a flat or package import in a test is looked up in.
+
+    The SDK runner puts `custom/` before `sdk/` on its import path, so a helper in
+    custom/ shadows an SDK helper of the same name. The folder of the script comes
+    last, for scripts that are not under a custom/ or sdk/ folder.
+    """
+    scripts_root = script_file.parent.parent
+    return [scripts_root / "custom", scripts_root / "sdk", script_file.parent]
+
+
 def _parse_module(path: Path, module_cache: _ModuleCache) -> Optional[ast.Module]:
     if path not in module_cache:
         try:
@@ -95,14 +112,9 @@ def _class_with_bases(
     class_name: str,
     module_cache: _ModuleCache,
     visited: set[tuple[Path, str]],
-    root: Path,
+    search_folders: list[Path],
 ) -> list[tuple[ast.ClassDef, ast.Module]]:
-    """The class and its ancestors that can be found, each with the module it is in.
-
-    Imports are looked up next to the importing file and in root, the folder of the
-    test script, which is where the SDK runs the scripts from (so a base class from
-    `from support_modules.helpers import Base` is found in root/support_modules).
-    """
+    """The class and its ancestors that can be found, each with the module it is in."""
     key = (path, class_name)
     module = _parse_module(path, module_cache)
     if module is None or key in visited:
@@ -128,38 +140,66 @@ def _class_with_bases(
             isinstance(node, ast.ClassDef) and node.name == base.id
             for node in module.body
         ):
-            classes += _class_with_bases(path, base.id, module_cache, visited, root)
+            classes += _class_with_bases(
+                path, base.id, module_cache, visited, search_folders
+            )
             continue
-        imported = _imported_module_path(module, base.id, [path.parent, root])
+        imported = _imported_class(module, base.id, path.parent, search_folders)
         if imported is not None:
-            classes += _class_with_bases(imported, base.id, module_cache, visited, root)
+            imported_path, imported_name = imported
+            classes += _class_with_bases(
+                imported_path, imported_name, module_cache, visited, search_folders
+            )
     return classes
 
 
-def _imported_module_path(
-    module: ast.Module, name: str, folders: list[Path]
-) -> Optional[Path]:
-    """Path of the module a name is imported from with `from x[.y] import name`, when
-    it is a .py file in one of the folders (a dotted name is a path below the folder).
+def _imported_class(
+    module: ast.Module,
+    local_name: str,
+    importing_folder: Path,
+    search_folders: list[Path],
+) -> Optional[tuple[Path, str]]:
+    """The file and the original class name behind a name bound by `from x import Name
+    [as Alias]`, when the module is a .py file we can find.
+
+    A relative import is looked up from the folder of the importing file. Any other
+    import is looked up in the folders the runner imports from, in order, where a dotted
+    name is a path below the folder.
     """
     for node in module.body:
-        if (
-            isinstance(node, ast.ImportFrom)
-            and node.level == 0
-            and node.module
-            and any(alias.asname is None and alias.name == name for alias in node.names)
-        ):
+        if not isinstance(node, ast.ImportFrom) or not node.module:
+            continue
+        for alias in node.names:
+            if (alias.asname or alias.name) != local_name:
+                continue
+            relative_path = Path(*node.module.split(".")).with_suffix(".py")
+            if node.level > 0:
+                base = importing_folder
+                for _ in range(node.level - 1):
+                    base = base.parent
+                folders = [base]
+            else:
+                folders = search_folders
             for folder in folders:
-                candidate = folder.joinpath(*node.module.split(".")).with_suffix(".py")
-                if candidate.is_file():
-                    return candidate
+                if (folder / relative_path).is_file():
+                    return folder / relative_path, alias.name
     return None
 
 
 def _module_constants(module: ast.Module) -> dict[str, Any]:
-    """Module-level `NAME = <literal>` assignments, used to resolve defaults."""
-    constants: dict[str, Any] = {}
+    """Module-level `NAME = <literal>` constants, used to resolve defaults.
+
+    A name that is assigned more than once is left out, since its value at the time of
+    a read is not known.
+    """
+    assignments: Counter[str] = Counter()
+    literals: dict[str, Any] = {}
     for node in module.body:
+        if isinstance(node, (*_FunctionNode, ast.ClassDef)):
+            assignments[node.name] += 1  # a def or class binds its name, not its locals
+        else:
+            for name in _assigned_names(node):
+                assignments[name] += 1
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
@@ -167,8 +207,17 @@ def _module_constants(module: ast.Module) -> dict[str, Any]:
         ):
             value = _literal_default(node.value, {})
             if value is not None:
-                constants[node.targets[0].id] = value
-    return constants
+                literals[node.targets[0].id] = value
+    return {name: value for name, value in literals.items() if assignments[name] == 1}
+
+
+def _assigned_names(node: ast.AST) -> list[str]:
+    """Names bound by this node and the nodes inside it."""
+    return [
+        child.id
+        for child in ast.walk(node)
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+    ]
 
 
 def _names_user_params(node: ast.expr) -> bool:
@@ -198,18 +247,35 @@ def _is_user_params_expression(node: ast.expr) -> bool:
     return False
 
 
-def _user_params_aliases(class_def: ast.ClassDef) -> set[str]:
-    """Local names bound to the parameters, e.g. `params = getattr(self, "user_params", {})`."""
-    aliases: set[str] = set()
-    for node in ast.walk(class_def):
+def _function_aliases(function: ast.AST) -> set[str]:
+    """Local names that always hold the parameters in this function, e.g.
+    `params = getattr(self, "user_params", {})`. A name that is also bound to anything
+    else in the function is not an alias.
+    """
+    bindings = Counter(_assigned_names(function))
+    alias_assignments: Counter[str] = Counter()
+    for node in ast.walk(function):
         if (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
             and _is_user_params_expression(node.value)
         ):
-            aliases.add(node.targets[0].id)
-    return aliases
+            alias_assignments[node.targets[0].id] += 1
+    return {
+        name for name, count in alias_assignments.items() if bindings[name] == count
+    }
+
+
+def _function_local_names(function: ast.AST) -> set[str]:
+    """Names bound inside a function: its arguments and everything it assigns."""
+    names = set(_assigned_names(function))
+    if isinstance(function, _FunctionNode):
+        arguments = function.args
+        every_argument = arguments.posonlyargs + arguments.args + arguments.kwonlyargs
+        names |= {argument.arg for argument in every_argument}
+        names |= {a.arg for a in (arguments.vararg, arguments.kwarg) if a}
+    return names
 
 
 def _string_constant(node: Optional[ast.expr]) -> Optional[str]:
@@ -232,8 +298,11 @@ def _literal_default(node: ast.expr, constants: dict[str, Any]) -> Any:
 
 
 def _is_json_friendly(value: Any) -> bool:
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or isinstance(value, (bool, int, str)):
         return True
+    if isinstance(value, float):
+        # The JSON response rejects nan and inf, which would fail the whole response
+        return math.isfinite(value)
     if isinstance(value, list):
         return all(_is_json_friendly(item) for item in value)
     if isinstance(value, dict):
@@ -247,11 +316,25 @@ def _is_json_friendly(value: Any) -> bool:
 def _user_param_reads(
     class_def: ast.ClassDef, constants: dict[str, Any]
 ) -> list[tuple[str, Any]]:
-    """Find `user_params.get("K"[, default])`, `user_params["K"]` and
-    `"K" in user_params`, as (name, default) pairs. Also for global_test_params, and
-    for a local alias of either (`params = getattr(self, "user_params", {})`).
+    """Find the reads of the parameters in the methods of a class, as (name, default)
+    pairs: `user_params.get("K"[, default])`, `user_params["K"]` and `"K" in user_params`.
+    Also for global_test_params, and for a local alias of either, which only counts in the
+    method that defines it.
     """
-    aliases = _user_params_aliases(class_def)
+    reads: list[tuple[str, Any]] = []
+    for function in ast.walk(class_def):
+        if isinstance(function, _FunctionNode):
+            reads += _function_reads(function, constants)
+    return reads
+
+
+def _function_reads(
+    function: ast.AST, constants: dict[str, Any]
+) -> list[tuple[str, Any]]:
+    aliases = _function_aliases(function)
+    # A constant is not resolved where the function binds the same name itself
+    local_names = _function_local_names(function)
+    visible_constants = {k: v for k, v in constants.items() if k not in local_names}
 
     def is_params(node: ast.expr) -> bool:
         return _is_user_params_expression(node) or (
@@ -259,7 +342,7 @@ def _user_param_reads(
         )
 
     reads: list[tuple[str, Any]] = []
-    for node in ast.walk(class_def):
+    for node in ast.walk(function):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -276,7 +359,9 @@ def _user_param_reads(
                         None,
                     )
                 default = (
-                    _literal_default(default_node, constants) if default_node else None
+                    _literal_default(default_node, visible_constants)
+                    if default_node
+                    else None
                 )
                 reads.append((name, default))
         elif (
@@ -288,9 +373,13 @@ def _user_param_reads(
             if name is not None:
                 reads.append((name, None))
         elif isinstance(node, ast.Compare):
+            # In a chain such as `a == b in params`, each operator compares the operand
+            # before it with the one after it
+            left = node.left
             for operator, comparator in zip(node.ops, node.comparators):
                 if isinstance(operator, (ast.In, ast.NotIn)) and is_params(comparator):
-                    name = _string_constant(node.left)
+                    name = _string_constant(left)
                     if name is not None:
                         reads.append((name, None))
+                left = comparator
     return reads

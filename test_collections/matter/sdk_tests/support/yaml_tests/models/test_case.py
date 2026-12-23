@@ -26,6 +26,7 @@ from app.test_engine.models import (
 from app.test_engine.models.test_case import (
     CUSTOM_TEST_IDENTIFIER,
     infer_parameter_type,
+    json_safe_default,
 )
 
 from ...chip.chip_server import ChipServerType
@@ -82,7 +83,7 @@ class YamlTestCase(TestCase):
             if param_name in YAML_NON_OVERRIDABLE_PARAMETERS:
                 continue
             if isinstance(value, dict):
-                default = value.get("defaultValue")
+                default = json_safe_default(value.get("defaultValue"))
                 declared_type = value.get("type")
                 param_type = (
                     str(declared_type)
@@ -90,8 +91,8 @@ class YamlTestCase(TestCase):
                     else infer_parameter_type(default)
                 )
             else:
-                default = value
-                param_type = infer_parameter_type(value)
+                default = json_safe_default(value)
+                param_type = infer_parameter_type(default)
             parameters.append(
                 {"name": param_name, "default": default, "type": param_type}
             )

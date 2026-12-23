@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import math
 from asyncio import CancelledError
 from typing import Any, List, Optional, Union
 
@@ -26,6 +27,28 @@ from .test_metadata import TestMetadata
 from .test_step import TestStep
 
 CUSTOM_TEST_IDENTIFIER = "custom"
+
+
+def json_safe_default(value: Any) -> Any:
+    """Return the value when the API can publish it as JSON, otherwise None (unknown).
+
+    The JSON response rejects non-finite floats (nan, inf), so a single such default
+    would make the whole test collections response fail. This also covers values nested in
+    lists and dicts, and types JSON has no form for.
+    """
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, list):
+        items = [json_safe_default(item) for item in value]
+        return items if all(a is b or a == b for a, b in zip(items, value)) else None
+    if isinstance(value, dict):
+        entries = {key: json_safe_default(item) for key, item in value.items()}
+        keys_are_strings = all(isinstance(key, str) for key in value)
+        same = all(entries[key] is value[key] or entries[key] == value[key] for key in value)
+        return entries if keys_are_strings and same else None
+    return None
 
 
 def infer_parameter_type(value: Any) -> Optional[str]:
@@ -73,7 +96,11 @@ class TestCase(TestObservable):
         defaults, such as a declared type.
         """
         return [
-            {"name": name, "default": value, "type": infer_parameter_type(value)}
+            {
+                "name": name,
+                "default": json_safe_default(value),
+                "type": infer_parameter_type(json_safe_default(value)),
+            }
             for name, value in cls.default_test_parameters().items()
         ]
 
