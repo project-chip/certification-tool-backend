@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field
 
@@ -26,9 +26,17 @@ class TestMetadata(BaseModel):
     mandatory: bool = False
 
 
+class TestParameter(BaseModel):
+    __test__ = False  # Needed to indicate to PyTest that this is not a "test"
+    name: str
+    default: Any = None
+    type: Optional[str] = None
+
+
 class TestCase(BaseModel):
     __test__ = False  # Needed to indicate to PyTest that this is not a "test"
     metadata: TestMetadata
+    parameters: List[TestParameter] = []
 
 
 class TestSuite(BaseModel):

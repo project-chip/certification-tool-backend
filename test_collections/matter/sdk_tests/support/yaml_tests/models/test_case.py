@@ -23,10 +23,13 @@ from app.test_engine.models import (
     TestCase,
     TestStep,
 )
-from app.test_engine.models.test_case import CUSTOM_TEST_IDENTIFIER
+from app.test_engine.models.test_case import (
+    CUSTOM_TEST_IDENTIFIER,
+    infer_parameter_type,
+)
 
 from ...chip.chip_server import ChipServerType
-from ...constants import USER_ACTIONS
+from ...constants import USER_ACTIONS, YAML_NON_OVERRIDABLE_PARAMETERS
 from ...models.matter_test_models import MatterTestStep, MatterTestType
 from ...yaml_tests.models.chip_test import ChipManualPromptTest, ChipTest
 from .yaml_test_models import YamlTest
@@ -65,6 +68,33 @@ class YamlTestCase(TestCase):
                     parameters[param_name] = value["defaultValue"]
             else:
                 parameters[param_name] = value
+        return parameters
+
+    @classmethod
+    def test_parameters_info(cls) -> list[dict[str, Any]]:
+        """Describe the YAML config entries, keeping the declared type when there is
+        one. An entry declared without a defaultValue is listed with a None default.
+        nodeId and cluster are left out, since the runner ignores them as test
+        parameters.
+        """
+        parameters = []
+        for param_name, value in cls.yaml_test.config.items():
+            if param_name in YAML_NON_OVERRIDABLE_PARAMETERS:
+                continue
+            if isinstance(value, dict):
+                default = value.get("defaultValue")
+                declared_type = value.get("type")
+                param_type = (
+                    str(declared_type)
+                    if declared_type is not None
+                    else infer_parameter_type(default)
+                )
+            else:
+                default = value
+                param_type = infer_parameter_type(value)
+            parameters.append(
+                {"name": param_name, "default": default, "type": param_type}
+            )
         return parameters
 
     async def setup(self) -> None:

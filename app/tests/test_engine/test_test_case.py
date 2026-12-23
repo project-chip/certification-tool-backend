@@ -149,3 +149,37 @@ def test_test_case_cancel_test_case() -> None:
         assert TestStateEnum.CANCELLED == case.state
         assert len(test_steps_cancelled) > 0
         assert len(case.test_steps) == len(test_steps_cancelled)
+
+
+def test_test_parameters_info_from_default_test_parameters() -> None:
+    """The parameters info lists each default with its inferred type."""
+
+    class TestCaseWithDefaults(TestCase):
+        @classmethod
+        def default_test_parameters(cls) -> dict[str, Any]:
+            return {
+                "flag": False,
+                "count": 3,
+                "ratio": 0.5,
+                "name": "abc",
+                "items": [1, 2],
+                "unset": None,
+            }
+
+    info = {
+        param["name"]: param for param in TestCaseWithDefaults.test_parameters_info()
+    }
+
+    assert info["flag"] == {"name": "flag", "default": False, "type": "bool"}
+    assert info["count"]["type"] == "int"
+    assert info["ratio"]["type"] == "float"
+    assert info["name"]["type"] == "string"
+    assert info["items"]["type"] == "json"
+    assert info["unset"] == {"name": "unset", "default": None, "type": None}
+
+
+def test_test_parameters_info_empty_by_default() -> None:
+    class TestCaseWithoutParameters(TestCase):
+        pass
+
+    assert TestCaseWithoutParameters.test_parameters_info() == []

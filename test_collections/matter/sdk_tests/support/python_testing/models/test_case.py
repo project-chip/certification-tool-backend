@@ -474,6 +474,11 @@ class PythonTestCase(TestCase, UserPromptSupport):
         return cls.python_test.PICS
 
     @classmethod
+    def test_parameters_info(cls) -> list[dict[str, Any]]:
+        """Parameters the test script reads, found by scanning it (best effort)."""
+        return cls.python_test.parameters
+
+    @classmethod
     def class_factory(
         cls, test: PythonTest, python_test_version: str, mandatory: bool
     ) -> Type[T]:

@@ -421,3 +421,45 @@ async def test_setup_super_error_handling() -> None:
         test.yaml_version = "some version"
         # Assert this doesn't raise an exception
         await test.setup()
+
+
+def test_yaml_test_case_class_test_parameters_info() -> None:
+    """The parameters info keeps the type declared in the YAML, falls back to the type
+    of the value otherwise, and lists entries that declare no default."""
+
+    test_input_config = {
+        "plain_int": 5,
+        "plain_str": "abc",
+        "typed": {"type": "node_id", "defaultValue": 305419896},
+        "typed_without_default": {"type": "char_string"},
+    }
+
+    test = yaml_test_instance(config=test_input_config)
+    case_class: Type[YamlTestCase] = YamlTestCase.class_factory(
+        test=test, yaml_version="version"
+    )
+
+    assert case_class.test_parameters_info() == [
+        {"name": "plain_int", "default": 5, "type": "int"},
+        {"name": "plain_str", "default": "abc", "type": "string"},
+        {"name": "typed", "default": 305419896, "type": "node_id"},
+        {"name": "typed_without_default", "default": None, "type": "char_string"},
+    ]
+
+
+def test_yaml_test_case_class_test_parameters_info_leaves_out_node_id_and_cluster() -> (
+    None
+):
+    """nodeId and cluster are in the YAML config but the runner ignores them as test
+    parameters, so they are not listed as parameters a user can set."""
+
+    test = yaml_test_instance(
+        config={"nodeId": 0x12344321, "cluster": "Access Control", "endpoint": 0}
+    )
+    case_class: Type[YamlTestCase] = YamlTestCase.class_factory(
+        test=test, yaml_version="version"
+    )
+
+    assert case_class.test_parameters_info() == [
+        {"name": "endpoint", "default": 0, "type": "int"}
+    ]

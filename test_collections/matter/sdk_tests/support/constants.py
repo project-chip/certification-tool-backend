@@ -15,3 +15,8 @@
 #
 
 USER_ACTIONS = ["UserPrompt", "PromptWithResponse", "VerifyVideoStream"]
+
+# YAML config entries that are not test parameters: nodeId is passed separately by the
+# YAML runner and cluster cannot be overridden, so a test_parameters entry with either
+# name is ignored.
+YAML_NON_OVERRIDABLE_PARAMETERS = frozenset({"nodeId", "cluster"})
