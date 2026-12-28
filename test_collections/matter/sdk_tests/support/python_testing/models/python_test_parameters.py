@@ -22,6 +22,11 @@ Base classes are looked up in the same file, and in the folders the SDK runner i
 from, in its order (`custom/` before `sdk/`), so a side-loaded helper that shadows an SDK
 one is the one scanned.
 
+Tests that declare their parameters with the SDK's `@pixit(name, type, description, ...)`
+decorator are read from the declaration, which also gives a description and whether the
+parameter is required. Those tests read their values with `self.pixit("name")`, which is
+not a read of `user_params`, so without this they would show no parameters.
+
 It cannot see keys that are built dynamically, or reads that happen in code outside
 those classes, so the result is a list of known parameters, not a complete contract.
 """
@@ -42,6 +47,9 @@ USER_PARAMS_NAMES = ("user_params", "global_test_params")
 # "ci_only_linux_skip_ota_cluster_disallowed_for_certification"), not something to set in
 # a certification run, so they are not listed.
 IGNORED_PARAMETER_PREFIXES = ("ci_only_",)
+
+# Python types that a @pixit declaration can name, as the type names of the API
+_PIXIT_TYPES = {"str": "string", "int": "int", "bool": "bool", "float": "float"}
 
 _ModuleCache = dict[Path, Optional[ast.Module]]
 _FunctionNode = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -68,6 +76,7 @@ def scan_test_parameters_cached(
 ) -> list[dict[str, Any]]:
     """Same as scan_test_parameters, sharing parsed modules through module_cache."""
     parameters: dict[str, Any] = {}
+    declared: dict[str, dict[str, Any]] = {}
     search_folders = _search_folders(script_file)
     classes = _class_with_bases(
         script_file, class_name, module_cache, set(), search_folders
@@ -80,11 +89,25 @@ def scan_test_parameters_cached(
             # Keep the first default that is not None, since a later read may omit it
             if name not in parameters or parameters[name] is None:
                 parameters[name] = default
+        for declaration in _pixit_declarations(class_def, constants):
+            if not declaration["name"].startswith(IGNORED_PARAMETER_PREFIXES):
+                # The class comes before its bases, so the first declaration wins
+                declared.setdefault(declaration["name"], declaration)
 
-    return [
-        {"name": name, "default": default, "type": infer_parameter_type(default)}
-        for name, default in sorted(parameters.items())
-    ]
+    result = []
+    for name in sorted(set(parameters) | set(declared)):
+        if name in declared:
+            result.append(declared[name])
+        else:
+            default = parameters[name]
+            result.append(
+                {
+                    "name": name,
+                    "default": default,
+                    "type": infer_parameter_type(default),
+                }
+            )
+    return result
 
 
 def _search_folders(script_file: Path) -> list[Path]:
@@ -346,6 +369,16 @@ def _function_reads(
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "pixit"
+            and node.args
+        ):
+            # self.pixit("name"): how a test reads a parameter it declared with @pixit
+            name = _resolved_string(node.args[0], visible_constants)
+            if name is not None:
+                reads.append((name, None))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
             and node.func.attr == "get"
             and is_params(node.func.value)
             and node.args
@@ -383,3 +416,86 @@ def _function_reads(
                         reads.append((name, None))
                 left = comparator
     return reads
+
+
+def _resolved_string(
+    node: Optional[ast.expr], constants: dict[str, Any]
+) -> Optional[str]:
+    """A string given as a literal or as a module constant."""
+    if isinstance(node, ast.Name):
+        value = constants.get(node.id)
+        return value if isinstance(value, str) else None
+    return _string_constant(node)
+
+
+def _is_pixit_call(node: ast.expr) -> bool:
+    """True for the call `pixit(...)` or `module.pixit(...)`."""
+    return isinstance(node, ast.Call) and (
+        (isinstance(node.func, ast.Name) and node.func.id == "pixit")
+        or (isinstance(node.func, ast.Attribute) and node.func.attr == "pixit")
+    )
+
+
+def _pixit_arguments(call: ast.Call) -> dict[str, ast.expr]:
+    """The arguments of a @pixit call by name: pixit(name, value_type, description,
+    required=True, default=<none>, sensitive=False).
+    """
+    names = ["name", "value_type", "description", "required", "default", "sensitive"]
+    arguments = dict(zip(names, call.args))
+    arguments.update({kw.arg: kw.value for kw in call.keywords if kw.arg})
+    return arguments
+
+
+def _pixit_declarations(
+    class_def: ast.ClassDef, constants: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """The parameters declared with `@pixit(...)` on the methods of a class.
+
+    Each has a name, a default (None when required, when it has none or is not a finite
+    literal, or when the parameter is sensitive), a type, a description and whether it is
+    required. A declaration whose name is not a string literal or a module constant is
+    skipped.
+    """
+    declarations: list[dict[str, Any]] = []
+    for function in class_def.body:
+        if not isinstance(function, _FunctionNode):
+            continue
+        for decorator in function.decorator_list:
+            if not _is_pixit_call(decorator):
+                continue
+            arguments = _pixit_arguments(decorator)
+            name = _resolved_string(arguments.get("name"), constants)
+            if name is None:
+                continue
+            required = (
+                _literal_default(arguments["required"], constants)
+                if "required" in arguments
+                else True
+            )
+            required = required is not False  # only an explicit False makes it optional
+            value_type = arguments.get("value_type")
+            type_name = (
+                _PIXIT_TYPES.get(value_type.id)
+                if isinstance(value_type, ast.Name)
+                else None
+            )
+            sensitive = (
+                _literal_default(arguments["sensitive"], constants) is True
+                if "sensitive" in arguments
+                else False
+            )
+            default = None
+            if not required and not sensitive and "default" in arguments:
+                default = _literal_default(arguments["default"], constants)
+            declarations.append(
+                {
+                    "name": name,
+                    "default": default,
+                    "type": type_name,
+                    "description": _resolved_string(
+                        arguments.get("description"), constants
+                    ),
+                    "required": required,
+                }
+            )
+    return declarations

@@ -334,3 +334,74 @@ def test_scan_chained_comparison_uses_the_operand_before_in(tmp_path: Path) -> N
     )
 
     assert list(parameters) == ["b"]
+
+
+def _scan_entries(tmp_path: Path, source: str, name: str = "TC_T") -> dict[str, Any]:
+    script = tmp_path / "sdk" / f"{name}.py"
+    script.parent.mkdir(exist_ok=True)
+    script.write_text(source)
+    return {p["name"]: p for p in scan_test_parameters(script, name)}
+
+
+def test_scan_reads_pixit_declarations(tmp_path: Path) -> None:
+    """A test that declares its parameters with @pixit reads them with self.pixit(),
+    which is not a read of user_params, so the declaration is what lists them."""
+    entries = _scan_entries(
+        tmp_path,
+        "PIXIT_SSID = 'PIXIT.WIFI.SSID'\n"
+        "DEFAULT_TIMEOUT = 30\n"
+        "class TC_T:\n"
+        "    @pixit('required_uri', str, 'A URI the DUT can reach')\n"
+        "    @pixit('timeout', int, 'Seconds to wait', required=False, default=DEFAULT_TIMEOUT)\n"
+        "    @pixit('cleanup', bool, 'Delete the file', False, True)\n"
+        "    @pixit(PIXIT_SSID, str, 'Access point name')\n"
+        "    @pixit('ignored_default', int, 'Default is ignored when required', required=True, default=5)\n"
+        "    @pixit('computed', int, 'Not a literal', required=False, default=compute())\n"
+        "    @pixit('secret', str, 'A password', required=False, default='hunter2', sensitive=True)\n"
+        "    @pixit('ci_only_switch', bool, 'CI', required=False, default=True)\n"
+        "    @async_test_body\n"
+        "    async def test_TC_T_1_1(self):\n"
+        "        self.pixit('timeout')\n",
+    )
+
+    assert entries["required_uri"] == {
+        "name": "required_uri",
+        "default": None,
+        "type": "string",
+        "description": "A URI the DUT can reach",
+        "required": True,
+    }
+    assert entries["timeout"]["default"] == 30  # a module constant
+    assert entries["timeout"]["type"] == "int"
+    assert entries["timeout"]["required"] is False
+    assert entries["cleanup"]["default"] is True  # given as positional arguments
+    assert entries["cleanup"]["required"] is False
+    assert "PIXIT.WIFI.SSID" in entries  # the name is a module constant
+    assert (
+        entries["ignored_default"]["default"] is None
+    )  # required: the default is ignored
+    assert entries["computed"]["default"] is None
+    assert entries["secret"]["default"] is None  # sensitive values are not published
+    assert "ci_only_switch" not in entries
+
+
+def test_scan_pixit_declaration_wins_over_a_read_and_comes_from_the_subclass(
+    tmp_path: Path,
+) -> None:
+    entries = _scan_entries(
+        tmp_path,
+        "class Base:\n"
+        "    @pixit('shared', int, 'From the base class', required=False, default=1)\n"
+        "    def f(self):\n"
+        "        self.user_params.get('shared', 99)\n"
+        "        self.pixit('only_read')\n"
+        "class TC_T(Base):\n"
+        "    @pixit('shared', int, 'From the test', required=False, default=2)\n"
+        "    def test_TC_T_1_1(self):\n"
+        "        pass\n",
+    )
+
+    assert entries["shared"]["default"] == 2
+    assert entries["shared"]["description"] == "From the test"
+    # A name only read with self.pixit() is listed, without a declaration
+    assert entries["only_read"] == {"name": "only_read", "default": None, "type": None}

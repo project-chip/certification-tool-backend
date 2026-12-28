@@ -31,6 +31,9 @@ class TestParameter(BaseModel):
     name: str
     default: Any = None
     type: Optional[str] = None
+    # Only for the parameters a Python test declares with the SDK's @pixit decorator
+    description: Optional[str] = None
+    required: Optional[bool] = None
 
 
 class TestCase(BaseModel):
