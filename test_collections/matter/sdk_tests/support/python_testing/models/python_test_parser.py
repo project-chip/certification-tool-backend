@@ -21,7 +21,13 @@ from typing import Any, Optional
 from app.test_engine.logger import test_engine_logger as logger
 
 from ...models.matter_test_models import MatterTestStep
+from ...paths import SDK_CHECKOUT_PATH
 from .python_test_models import PythonTest, PythonTestType
+from .python_test_parameters import scan_test_parameters_cached
+
+# Folder holding the sdk/ and custom/ test scripts. The "path" of a parsed test is
+# relative to it and has no extension, e.g. "sdk/TC_ACL_2_1".
+PYTHON_SCRIPTS_PATH = SDK_CHECKOUT_PATH / "python_testing" / "scripts"
 
 TC_TEST_FUNCTION_PATTERN = re.compile(r"test_(?P<title>TC_[\S]+)")
 
@@ -45,19 +51,27 @@ device_requirement_needs_commissioning = {
 }
 
 
-def parse_python_script(path: Path) -> list[PythonTest]:
+def parse_python_script(
+    path: Path, scripts_path: Path = PYTHON_SCRIPTS_PATH
+) -> list[PythonTest]:
     """Parse a JSON file of SDK Python test info into a list of PythonTest models.
 
     The JSON file is generated from the SDK's Python test scripts and holds one entry
     per test function, with its class name, description, PICS, path and steps.
 
+    The parameters each test reads are found by scanning its script, which is looked
+    up under scripts_path. A script that is not there leaves the parameters empty.
+
     Args:
         path (Path): Path to the JSON file.
+        scripts_path (Path): Folder holding the test scripts.
 
     Returns:
-        list[PythonTest]: Parsed tests, annotated with their file path and test type.
+        list[PythonTest]: Parsed tests, annotated with their file path, test type
+        and parameters.
     """
     python_tests: list[PythonTest] = []
+    script_modules_cache: dict = {}
 
     with open(path, "r") as json_file:
         parsed_scripts = json.load(json_file)
@@ -116,6 +130,11 @@ def parse_python_script(path: Path) -> list[PythonTest]:
                     path=test_path,
                     class_name=test_class_name,
                     python_test_type=python_test_type,
+                    parameters=scan_test_parameters_cached(
+                        scripts_path / f"{test_path}.py",
+                        test_class_name,
+                        script_modules_cache,
+                    ),
                 )
             )
 

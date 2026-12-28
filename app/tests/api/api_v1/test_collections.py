@@ -54,6 +54,15 @@ def test_read_available_test_collections(client: TestClient) -> None:
     test_suite_expected = test_suites["TestSuiteExpected"]
     assert "metadata" in test_suite_expected
 
+    # Every test case lists the parameters it accepts, empty when it has none
+    test_cases = [
+        test_case
+        for suite in test_suites.values()
+        for test_case in suite["test_cases"].values()
+    ]
+    assert len(test_cases) > 0
+    assert all(isinstance(case["parameters"], list) for case in test_cases)
+
 
 def test_rescan_test_collections(client: TestClient) -> None:
     rescan_changes = RescanChanges(

@@ -19,7 +19,12 @@ from unittest.mock import MagicMock, PropertyMock
 
 from app.default_environment_config import default_environment_config
 from app.models import TestCaseExecution
-from app.test_engine.models.test_case import TestCase, TestStateEnum, TestStep
+from app.test_engine.models.test_case import (
+    TestCase,
+    TestStateEnum,
+    TestStep,
+    json_safe_default,
+)
 
 TEST_PARAMETER_NAME_1 = "param1"
 TEST_PARAMETER_NAME_2 = "param2"
@@ -149,3 +154,54 @@ def test_test_case_cancel_test_case() -> None:
         assert TestStateEnum.CANCELLED == case.state
         assert len(test_steps_cancelled) > 0
         assert len(case.test_steps) == len(test_steps_cancelled)
+
+
+def test_test_parameters_info_from_default_test_parameters() -> None:
+    """The parameters info lists each default with its inferred type."""
+
+    class TestCaseWithDefaults(TestCase):
+        @classmethod
+        def default_test_parameters(cls) -> dict[str, Any]:
+            return {
+                "flag": False,
+                "count": 3,
+                "ratio": 0.5,
+                "name": "abc",
+                "items": [1, 2],
+                "unset": None,
+            }
+
+    info = {
+        param["name"]: param for param in TestCaseWithDefaults.test_parameters_info()
+    }
+
+    assert info["flag"] == {"name": "flag", "default": False, "type": "bool"}
+    assert info["count"]["type"] == "int"
+    assert info["ratio"]["type"] == "float"
+    assert info["name"]["type"] == "string"
+    assert info["items"]["type"] == "json"
+    assert info["unset"] == {"name": "unset", "default": None, "type": None}
+
+
+def test_test_parameters_info_empty_by_default() -> None:
+    class TestCaseWithoutParameters(TestCase):
+        pass
+
+    assert TestCaseWithoutParameters.test_parameters_info() == []
+
+
+def test_json_safe_default_keeps_json_values_and_drops_the_rest() -> None:
+    assert json_safe_default(None) is None
+    assert json_safe_default(False) is False
+    assert json_safe_default(3) == 3
+    assert json_safe_default(0.5) == 0.5
+    assert json_safe_default("a") == "a"
+    assert json_safe_default({"a": [1, 2.5]}) == {"a": [1, 2.5]}
+    # nan and inf cannot be sent as JSON, also when nested
+    assert json_safe_default(float("nan")) is None
+    assert json_safe_default(float("inf")) is None
+    assert json_safe_default([1, float("inf")]) is None
+    assert json_safe_default({"a": float("-inf")}) is None
+    # Types JSON has no form for
+    assert json_safe_default(b"bytes") is None
+    assert json_safe_default({1: "non-string key"}) is None

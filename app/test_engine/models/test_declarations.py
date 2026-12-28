@@ -26,7 +26,10 @@ class TestCaseDeclaration(object):
         self.class_ref = class_ref
 
     def as_dict(self) -> dict:
-        return {"metadata": self.metadata}
+        return {
+            "metadata": self.metadata,
+            "parameters": self.class_ref.test_parameters_info(),
+        }
 
     @property
     def pics(self) -> set[str]:
