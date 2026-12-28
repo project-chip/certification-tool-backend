@@ -15,12 +15,13 @@
 #
 from __future__ import annotations
 
+import asyncio
 import re
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from random import randrange
-from time import sleep, time
+from time import time
 from typing import Generator, Optional, Union, cast
 
 import loguru
@@ -92,6 +93,11 @@ class ChipServer(metaclass=Singleton):
 
         return self.__node_id
 
+    @property
+    def is_started(self) -> bool:
+        """True once the server is up, i.e. `node_id` is the one in use for the DUT."""
+        return self.__server_started
+
     def generate_manual_pairing_code_with_chip_tool(
         self,
         discriminator: str,
@@ -99,6 +105,7 @@ class ChipServer(metaclass=Singleton):
         version: int = 0,
         vendor_id: int = 0,
         product_id: int = 0,
+        enable_container_logs: Optional[bool] = None,
     ) -> str:
         """Generate manual pairing code using chip-tool payload command.
 
@@ -110,6 +117,7 @@ class ChipServer(metaclass=Singleton):
             version: Version number (default: 0)
             vendor_id: Vendor ID (default: 0)
             product_id: Product ID (default: 0)
+            enable_container_logs: Per-run override for container-operation logging
 
         Returns:
             str: Manual pairing code or empty string if generation fails
@@ -140,6 +148,7 @@ class ChipServer(metaclass=Singleton):
             result = self.sdk_container.send_command(
                 command,
                 prefix=CHIP_TOOL_EXE,
+                enable_container_logs=enable_container_logs,
             )
 
             # Parse the output result to extract the manual pairing code
@@ -186,7 +195,7 @@ class ChipServer(metaclass=Singleton):
         self.logger.info(f"New Node Id generated: {hex(self.__node_id)}")
         return self.__node_id
 
-    async def __wait_for_server_start(self, log_generator: Generator) -> bool:
+    def __wait_for_server_start_sync(self, log_generator: Generator) -> bool:
         for chunk in log_generator:
             decoded_log = chunk.decode().strip()
             log_lines = decoded_log.splitlines()
@@ -195,11 +204,19 @@ class ChipServer(metaclass=Singleton):
                     self.logger.log(CHIPTOOL_LEVEL, line)
                     return True
                 self.logger.log(CHIPTOOL_LEVEL, line)
-        else:
-            return False
+        return False
+
+    async def __wait_for_server_start(self, log_generator: Generator) -> bool:
+        # Iterating log_generator blocks on the live Docker exec socket until
+        # chip-tool prints its startup line - offload so it doesn't freeze
+        # the event loop for the whole chip-tool boot sequence.
+        return await asyncio.to_thread(self.__wait_for_server_start_sync, log_generator)
 
     async def start(
-        self, server_type: ChipServerType, use_paa_certs: bool = False
+        self,
+        server_type: ChipServerType,
+        use_paa_certs: bool = False,
+        enable_container_logs: Optional[bool] = None,
     ) -> Generator:
         if self.__server_started:
             self.logger.info("Chip server is already started")
@@ -234,11 +251,13 @@ class ChipServer(metaclass=Singleton):
         # Need to store the command to use it later to stop the proccess
         self.__server_full_command = " ".join([prefix] + command)
 
-        exec_result = self.sdk_container.send_command(
+        exec_result = await asyncio.to_thread(
+            self.sdk_container.send_command,
             command,
             prefix=prefix,
             is_stream=True,
             is_socket=False,
+            enable_container_logs=enable_container_logs,
         )
         self.__server_logs = exec_result.output
         self.__chip_server_id = exec_result.exec_id
@@ -253,7 +272,7 @@ class ChipServer(metaclass=Singleton):
 
         return cast(Generator, self.__server_logs)
 
-    def __wait_for_server_exit(self) -> Optional[int]:
+    async def __wait_for_server_exit(self) -> Optional[int]:
         if self.__chip_server_id is None:
             self.logger.info(
                 "Server execution id not found, cannot wait for server exit."
@@ -265,30 +284,37 @@ class ChipServer(metaclass=Singleton):
         # In case the timeout is triggered, the process continues after logging
         sleeping_seconds = CHIP_SERVER_EXIT_TIMEOUT / 5
         timeout = time() + CHIP_SERVER_EXIT_TIMEOUT
-        exit_code = self.sdk_container.exec_exit_code(self.__chip_server_id)
+        exit_code = await asyncio.to_thread(
+            self.sdk_container.exec_exit_code, self.__chip_server_id
+        )
 
         while exit_code is None and time() <= timeout:
             self.logger.info(
                 f"Sleeping for {sleeping_seconds} seconds before verifying chip server "
                 "exit code again."
             )
-            sleep(sleeping_seconds)
-            exit_code = self.sdk_container.exec_exit_code(self.__chip_server_id)
+            await asyncio.sleep(sleeping_seconds)
+            exit_code = await asyncio.to_thread(
+                self.sdk_container.exec_exit_code, self.__chip_server_id
+            )
 
         if exit_code is None:
             raise ChipServerExitError("Timeout while waiting to exit chip server")
 
         return exit_code
 
-    async def stop(self) -> None:
+    async def stop(self, enable_container_logs: Optional[bool] = None) -> None:
         if not self.__server_started:
             return
 
         try:
-            self.sdk_container.send_command(
-                f'-SIGTERM -f "{self.__server_full_command}"', prefix="pkill"
+            await asyncio.to_thread(
+                self.sdk_container.send_command,
+                f'-SIGTERM -f "{self.__server_full_command}"',
+                prefix="pkill",
+                enable_container_logs=enable_container_logs,
             )
-            self.__wait_for_server_exit()
+            await self.__wait_for_server_exit()
         except Exception as e:
             # Issue: https://github.com/project-chip/certification-tool/issues/414
             self.logger.info(
@@ -305,6 +331,8 @@ class ChipServer(metaclass=Singleton):
         path = Path(DOCKER_LOGS_PATH) / filename
         return f'--trace_file "{path}" --trace_decode 1'
 
-    async def restart(self) -> None:
-        await self.stop()
-        await self.start(self.__server_type, self.__use_paa_certs)
+    async def restart(self, enable_container_logs: Optional[bool] = None) -> None:
+        await self.stop(enable_container_logs)
+        await self.start(
+            self.__server_type, self.__use_paa_certs, enable_container_logs
+        )

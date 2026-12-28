@@ -23,6 +23,7 @@ from unittest.mock import call
 
 import pytest
 from faker import Faker
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy.orm import Session
 
 from app import crud, models, schemas
@@ -36,6 +37,7 @@ from app.schemas.test_run_execution import (
 )
 from app.tests.utils.operator import operator_base_dict
 from app.tests.utils.project import create_random_project
+from app.tests.utils.test_pics_data import create_random_pics
 from app.tests.utils.test_run_config import (
     random_test_run_config_dict,
     test_run_config_base_dict,
@@ -77,6 +79,44 @@ def test_get_test_run_execution(db: Session) -> None:
     assert test_run_execution.id == stored_test_run_execution.id
     assert test_run_execution.title == stored_test_run_execution.title
     assert test_run_execution.description == stored_test_run_execution.description
+
+
+def test_create_test_run_execution_snapshots_project_pics(db: Session) -> None:
+    """When execution_pics is not explicitly provided at creation, create()
+    must snapshot the project's current PICS into execution_pics, so
+    effective_pics reflects what was configured at run time even if the
+    project's PICS are edited later."""
+    project = create_random_project(db, config={}, pics=create_random_pics())
+
+    test_run_execution_in = TestRunExecutionCreate(
+        title=random_lower_string(), project_id=project.id
+    )
+    test_run_execution = crud.test_run_execution.create(
+        db=db, obj_in=test_run_execution_in, selected_tests={}
+    )
+
+    assert test_run_execution.execution_pics is not None
+    assert test_run_execution.execution_pics == jsonable_encoder(project.pics)
+
+
+def test_create_test_run_execution_preserves_explicit_execution_pics_override(
+    db: Session,
+) -> None:
+    """An explicitly provided execution_pics (e.g. from the CLI) must not be
+    overwritten by the project's PICS snapshot."""
+    project = create_random_project(db, config={}, pics=create_random_pics())
+    override_pics = {"clusters": {}}
+
+    test_run_execution_in = TestRunExecutionCreate(
+        title=random_lower_string(),
+        project_id=project.id,
+        execution_pics=override_pics,
+    )
+    test_run_execution = crud.test_run_execution.create(
+        db=db, obj_in=test_run_execution_in, selected_tests={}
+    )
+
+    assert test_run_execution.execution_pics == override_pics
 
 
 def test_update_test_run_execution(db: Session) -> None:
@@ -885,3 +925,54 @@ def test_get_test_run_executions_limit_zero_returns_all(db: Session) -> None:
     created_ids = {tr.id for tr in test_runs}
     result_ids = {tr.id for tr in all_results}
     assert created_ids.issubset(result_ids)
+
+
+def test_iter_log_entries_yields_entries_in_seq_order(db: Session) -> None:
+    """iter_log_entries() must return a run's entries ordered by seq, and must
+    not depend on the run's `log` relationship being loaded - its whole purpose
+    is to avoid materializing the collection."""
+    test_run_execution = crud.test_run_execution.create(
+        db=db,
+        obj_in=TestRunExecutionCreate(**random_test_run_execution_dict()),
+        selected_tests={},
+    )
+    # Appended out of order to prove the ordering comes from seq rather than
+    # from insertion order or id.
+    for seq in (2, 0, 1):
+        db.add(
+            models.TestRunLogEntry(
+                test_run_execution_id=test_run_execution.id,
+                seq=seq,
+                level="INFO",
+                timestamp=1684878223.0 + seq,
+                message=f"entry {seq}",
+            )
+        )
+    db.commit()
+    db.expire(test_run_execution, ["log"])
+
+    entries = list(
+        crud.test_run_execution.iter_log_entries(
+            db=db, run_id=test_run_execution.id, batch_size=2
+        )
+    )
+
+    assert [entry.seq for entry in entries] == [0, 1, 2]
+    assert [entry.message for entry in entries] == ["entry 0", "entry 1", "entry 2"]
+
+
+def test_iter_log_entries_is_empty_for_a_run_with_no_log(db: Session) -> None:
+    test_run_execution = crud.test_run_execution.create(
+        db=db,
+        obj_in=TestRunExecutionCreate(**random_test_run_execution_dict()),
+        selected_tests={},
+    )
+
+    assert (
+        list(
+            crud.test_run_execution.iter_log_entries(
+                db=db, run_id=test_run_execution.id
+            )
+        )
+        == []
+    )

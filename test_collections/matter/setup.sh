@@ -28,15 +28,15 @@ readarray packagelist < "$MATTER_PROGRAM_DIR/scripts/package-dependency-list.txt
 SAVEIFS=$IFS
 IFS=$(echo -en "\r")
 for package in ${packagelist[@]}; do
-  print_script_step "Instaling package: ${package[@]}"
-  sudo DEBIAN_FRONTEND=noninteractive sudo apt-get satisfy ${package[@]} -y --allow-downgrades 
+  print_script_step "Installing package: ${package[@]}"
+  sudo DEBIAN_FRONTEND=noninteractive apt-get satisfy ${package[@]} -y --allow-downgrades
 done
 IFS=$SAVEIFS 
 
 print_script_step "Fetching sample apps"
-$MATTER_PROGRAM_DIR/scripts/update-sample-apps.sh
+"$MATTER_PROGRAM_DIR/scripts/update-sample-apps.sh"
 
 print_script_step "Fetching PAA Certs from SDK"
-$MATTER_PROGRAM_DIR/scripts/update-paa-certs.sh
+"$MATTER_PROGRAM_DIR/scripts/update-paa-certs.sh"
 
 print_end_of_script

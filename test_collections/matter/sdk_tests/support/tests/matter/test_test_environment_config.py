@@ -28,6 +28,7 @@ from test_collections.matter.sdk_tests.support.tests.utils.utils import (
     default_config_thread_no_ba_port,
     default_config_thread_valid,
     default_matter_config,
+    default_matter_config_with_th_config,
 )
 from test_collections.matter.test_environment_config import TestEnvironmentConfigMatter
 
@@ -36,6 +37,49 @@ def test_create_config_matter_with_valid_config_success() -> None:
     config_matter = TestEnvironmentConfigMatter(**default_matter_config)
 
     assert config_matter is not None
+
+
+def test_create_config_matter_with_no_th_config_defaults_to_none() -> None:
+    config_matter = TestEnvironmentConfigMatter(**default_matter_config)
+
+    assert config_matter.th_config is None
+
+
+def test_create_config_matter_with_th_config_round_trips() -> None:
+    config_matter = TestEnvironmentConfigMatter(**default_matter_config_with_th_config)
+
+    assert config_matter.th_config is not None
+    assert config_matter.th_config.prompt_timeout_seconds == 120
+    assert config_matter.th_config.enable_realtime_python_test_logs is True
+    assert config_matter.th_config.enable_container_logs is True
+
+
+def test_create_config_matter_with_no_th_config_enable_container_logs_defaults_none() -> (  # noqa: E501
+    None
+):
+    config_matter = TestEnvironmentConfigMatter(**default_matter_config)
+
+    assert config_matter.th_config is None
+
+
+def test_create_config_matter_with_invalid_enable_container_logs_type_fails() -> None:
+    config = {
+        **default_matter_config,
+        "th_config": {"enable_container_logs": "not-a-bool"},
+    }
+
+    with pytest.raises(TestEnvironmentConfigError):
+        TestEnvironmentConfigMatter(**config)
+
+
+def test_create_config_matter_with_invalid_th_config_type_fails() -> None:
+    config = {
+        **default_matter_config,
+        "th_config": {"prompt_timeout_seconds": "not-a-number"},
+    }
+
+    with pytest.raises(TestEnvironmentConfigError):
+        TestEnvironmentConfigMatter(**config)
 
 
 def test_create_config_matter_with_no_config_fails() -> None:
@@ -290,7 +334,6 @@ def test_create_config_matter_with_only_manual_code_succeeds() -> None:
         "ble-wifi",
         "ble-thread",
         "wifipaf-wifi",
-        "nfc-thread",
     ],
 )
 def test_create_config_matter_with_non_thread_modes_no_ba_params_succeeds(
@@ -329,6 +372,117 @@ def test_create_config_matter_with_non_thread_modes_no_ba_params_succeeds(
 
     assert config_matter is not None
     assert config_matter.dut_config.pairing_mode == pairing_mode
+
+
+@pytest.mark.parametrize("pairing_mode", ["nfc-thread", "nfc-wifi"])
+def test_create_config_matter_nfc_without_discriminator_and_setup_code_succeeds(
+    pairing_mode: str,
+) -> None:
+    """Test that NFC pairing modes succeed without discriminator and setup_code."""
+    config = {
+        "network": {
+            "fabric_id": "0",
+            "thread": {
+                "dataset": {
+                    "channel": "15",
+                    "panid": "0x1234",
+                    "extpanid": "1111111122222222",
+                    "networkkey": "00112233445566778899aabbccddeeff",
+                    "networkname": "DEMO",
+                },
+                "rcp_serial_path": "/dev/ttyACM0",
+                "rcp_baudrate": 115200,
+                "on_mesh_prefix": "fd11:22::/64",
+                "network_interface": "eth0",
+            },
+            "wifi": {"ssid": "testharness", "password": "wifi-password"},
+        },
+        "dut_config": {
+            "pairing_mode": pairing_mode,
+            "chip_use_paa_certs": False,
+            "trace_log": True,
+        },
+        "test_parameters": None,
+    }
+
+    config_matter = TestEnvironmentConfigMatter(**config)
+
+    assert config_matter is not None
+    assert config_matter.dut_config.pairing_mode == pairing_mode
+    assert config_matter.dut_config.discriminator is None
+    assert config_matter.dut_config.setup_code is None
+
+
+@pytest.mark.parametrize("pairing_mode", ["nfc-thread", "nfc-wifi"])
+def test_create_config_matter_nfc_with_discriminator_succeeds(
+    pairing_mode: str,
+) -> None:
+    """Test that NFC pairing modes accept discriminator (it is ignored at runtime)."""
+    config = {
+        "network": {
+            "fabric_id": "0",
+            "thread": {
+                "dataset": {
+                    "channel": "15",
+                    "panid": "0x1234",
+                    "extpanid": "1111111122222222",
+                    "networkkey": "00112233445566778899aabbccddeeff",
+                    "networkname": "DEMO",
+                },
+                "rcp_serial_path": "/dev/ttyACM0",
+                "rcp_baudrate": 115200,
+                "on_mesh_prefix": "fd11:22::/64",
+                "network_interface": "eth0",
+            },
+            "wifi": {"ssid": "testharness", "password": "wifi-password"},
+        },
+        "dut_config": {
+            "pairing_mode": pairing_mode,
+            "discriminator": "3840",
+            "chip_use_paa_certs": False,
+            "trace_log": True,
+        },
+        "test_parameters": None,
+    }
+
+    config_matter = TestEnvironmentConfigMatter(**config)
+    assert config_matter.dut_config.discriminator == "3840"
+
+
+@pytest.mark.parametrize("pairing_mode", ["nfc-thread", "nfc-wifi"])
+def test_create_config_matter_nfc_with_setup_code_succeeds(
+    pairing_mode: str,
+) -> None:
+    """Test that NFC pairing modes accept setup_code (it is ignored at runtime)."""
+    config = {
+        "network": {
+            "fabric_id": "0",
+            "thread": {
+                "dataset": {
+                    "channel": "15",
+                    "panid": "0x1234",
+                    "extpanid": "1111111122222222",
+                    "networkkey": "00112233445566778899aabbccddeeff",
+                    "networkname": "DEMO",
+                },
+                "rcp_serial_path": "/dev/ttyACM0",
+                "rcp_baudrate": 115200,
+                "on_mesh_prefix": "fd11:22::/64",
+                "network_interface": "eth0",
+            },
+            "wifi": {"ssid": "testharness", "password": "wifi-password"},
+        },
+        "dut_config": {
+            "pairing_mode": pairing_mode,
+            "setup_code": "20202021",
+            "chip_use_paa_certs": False,
+            "trace_log": True,
+        },
+        "test_parameters": None,
+    }
+
+    config_matter = TestEnvironmentConfigMatter(**config)
+    assert config_matter.dut_config.setup_code == "20202021"
 
 
 def test_create_config_matter_without_discriminator_fails() -> None:

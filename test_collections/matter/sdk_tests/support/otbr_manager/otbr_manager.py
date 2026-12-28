@@ -27,13 +27,21 @@ from typing import Any, Generator, Optional
 import docker
 from docker.models.containers import Container
 from loguru import logger
-from retry import retry
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from app.container_manager import container_manager
 from app.schemas.test_environment_config import ThreadAutoConfig
 from app.singleton import Singleton
 
-DEFAULT_DOCKER_IMAGE = "nrfconnect/otbr:9185bda"  # spell-checker:disable-line
+DEFAULT_DOCKER_IMAGE = (
+    "openthread/otbr@sha256:"
+    "aa02bd1534984be704c84a575f97412c71fab504e6e1f094d0de4e06bfe46cf3"
+)
 
 APP_PATH = Path(__file__).parent.parent.resolve()
 BACKEND_DOCKER_OTBR_DIRNAME = Path(__file__).resolve().parent.relative_to(APP_PATH)
@@ -164,12 +172,16 @@ class ThreadBorderRouter(metaclass=Singleton):
 
     async def __is_border_router_running(self) -> None:
         @retry(
-            (ThreadBorderRouterError, docker.errors.APIError),
-            tries=4,
-            delay=3,
-            backoff=2,
-            max_delay=10,
-            logger=logger,
+            retry=retry_if_exception_type(
+                (ThreadBorderRouterError, docker.errors.APIError)
+            ),
+            stop=stop_after_attempt(4),
+            wait=wait_exponential(multiplier=3, max=10),
+            before_sleep=lambda retry_state: logger.warning(
+                f"{retry_state.outcome.exception()}, retrying in "
+                f"{retry_state.next_action.sleep} seconds..."
+            ),
+            reraise=True,
         )
         def _otbr_status() -> None:
             service_status = self._send_command(
@@ -227,6 +239,7 @@ class ThreadBorderRouter(metaclass=Singleton):
         self._send_command("thread start")
         self._send_command(f"prefix add {self.__on_mesh_prefix} pasor")
         self._send_command("netdata register")
+        self._send_command("srp server enable")
 
         # Allow OTBR extra time to form the network, before attempting to use.
         await asyncio.sleep(OTBR_READINESS_EXTRA_TIME)

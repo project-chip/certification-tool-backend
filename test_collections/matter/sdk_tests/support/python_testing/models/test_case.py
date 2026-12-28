@@ -22,9 +22,16 @@ from pathlib import Path
 from socket import SocketIO
 from typing import Any, Optional, Type, TypeVar
 
+from app.constants.shared_constants import NFC_PAIRING_MODES
 from app.core.config import settings
 from app.models import TestCaseExecution
-from app.test_engine.logger import PYTHON_TEST_LEVEL
+from app.schemas.test_environment_config import get_th_config_value
+from app.test_engine.logger import (
+    AUTO_COMMISSION_PREFIX,
+    COMMISSIONING_LEVEL,
+    NO_AUTO_COMMISSION_PREFIX,
+    PYTHON_TEST_LEVEL,
+)
 from app.test_engine.logger import test_engine_logger as logger
 from app.test_engine.models import TestCase, TestStep
 from app.test_engine.models.manual_test_case import TestError
@@ -44,7 +51,7 @@ from test_collections.matter.test_environment_config import TestEnvironmentConfi
 
 from ...pics import PICS_FILE_PATH
 from ...sdk_container import SDKContainer
-from ...utils import prompt_for_commissioning_mode
+from ...utils import dut_commissioning_hint, prompt_for_commissioning_mode
 from .python_test_models import PythonTest, PythonTestType
 from .python_testing_hooks_proxy import (
     SDKPythonTestResultBase,
@@ -57,6 +64,7 @@ from .utils import (
     DUTCommissioningError,
     PromptOption,
     commission_device,
+    format_native_log_line,
     generate_command_arguments,
     should_perform_new_commissioning,
 )
@@ -64,9 +72,36 @@ from .utils import (
 # Timeout for user prompts in seconds.
 USER_PROMPT_TIMEOUT = 120
 
-# Log batching configuration
-LOG_BATCH_SIZE = 50  # Number of log lines to send per batch
-LOG_BATCH_DELAY = 0.01  # Delay in seconds between batches (10ms)
+# Log batching configuration, shared by every path that replays SDK output
+# through the logger: the real-time per-step display, the end-of-run replay
+# (real-time logging disabled) and the catch-up for content the per-step path
+# missed. The UI is not paced by this: log entries reach it through
+# TestLogHandler's periodic flush, so a fixed delay between batches only slows
+# the test case down (10ms per 50 lines was ~10.5s for a 52k-line test case).
+#
+# Each pass of the event loop runs one full batch synchronously, so a large
+# batch holds the loop for as long as that batch takes to log. Other tasks
+# (e.g. TestLogHandler's periodic flush, on a 2s interval) wake up through
+# several call_soon hops - timer fires, a wrapping sleep's Task resumes, a
+# gather() callback fires, the outer task resumes - and each hop costs one
+# pass. With a large batch and a bare `asyncio.sleep(0)` yield, each of those
+# hops costs a full batch's worth of time, so a handful of hops can add up to
+# several multiples of the flush interval before the flush actually lands -
+# which is what produced bursty, several-seconds-late UI updates in practice.
+# A smaller batch makes each pass (and so each hop) cheap, and a tiny real
+# delay - rather than sleep(0) - keeps this task off the ready queue for that
+# instant so the loop can run other tasks' hop chains back to back instead of
+# only ever running this loop's next batch first.
+REPLAY_LOG_BATCH_SIZE = 200
+# 1ms, not lower: uvicorn[standard] (this app's ASGI server, see Dockerfile)
+# pulls in uvloop, which rounds asyncio.sleep()'s delay to whole libuv
+# milliseconds - anything that rounds to 0ms (i.e. under ~0.5ms) falls back
+# to a bare call_soon, degenerating into the same sleep(0) behavior this
+# constant exists to avoid (see the comment above). 1ms is the smallest
+# delay that's guaranteed to still be a real, timer-based sleep under
+# uvloop, which is what actually lets other tasks' hop chains run promptly
+# between batches instead of losing the race to this loop's next batch.
+REPLAY_LOG_YIELD_DELAY = 0.001
 
 # Marker prefix printed by the SDK before each test step's output
 STEP_MARKER_PREFIX = "***** Test Step "
@@ -93,6 +128,8 @@ class PythonTestCase(TestCase, UserPromptSupport):
     python_test: PythonTest
     python_test_version: str
     test_socket: Optional[SocketIO]
+    # Options the SDK Python test runner accepts, set by the test suite during setup.
+    runner_options: Optional[set[str]] = None
 
     def __init__(self, test_case_execution: TestCaseExecution) -> None:
         super().__init__(test_case_execution=test_case_execution)
@@ -132,8 +169,12 @@ class PythonTestCase(TestCase, UserPromptSupport):
     ) -> None:
         pass
 
-    def test_stop(self, exception: Exception, duration: int) -> None:
+    def test_stop(self, exception: Optional[str], duration: int) -> None:
+        # `exception` is sent as a string by the SDK-side client, because the
+        # mobly exception object cannot be unpickled in the backend.
         self.test_stop_called = True
+        if exception:
+            logger.warning(f"Python test failure reason: {exception}")
 
     def test_skipped(self, filename: str, name: str) -> None:
         self.mark_as_not_applicable()
@@ -157,8 +198,42 @@ class PythonTestCase(TestCase, UserPromptSupport):
         self, logger: Any, logs: str, duration: int, request: Any
     ) -> None:
         # Display logs captured during this step only if real-time logging is enabled
-        if settings.ENABLE_REALTIME_PYTHON_TEST_LOGS:
+        if self._realtime_logs_enabled():
             await self._display_step_logs()
+
+    def _safe_config(self) -> Optional[dict]:
+        """`.config`, or None if it's unavailable (e.g. a test double with no
+        wired-up project/execution chain). Used by the th_config resolvers below,
+        whose contract is to fall back to the env var default rather than raise
+        when project config can't be determined."""
+        try:
+            return self.config
+        except Exception:
+            return None
+
+    def _realtime_logs_enabled(self) -> bool:
+        """Whether Python test logs should be displayed incrementally per step.
+
+        The project's th_config.enable_realtime_python_test_logs, when explicitly
+        set, overrides the instance-wide ENABLE_REALTIME_PYTHON_TEST_LOGS env var.
+        """
+        override = get_th_config_value(
+            self._safe_config(), "enable_realtime_python_test_logs"
+        )
+        if override is not None:
+            return bool(override)
+        return settings.ENABLE_REALTIME_PYTHON_TEST_LOGS
+
+    def _container_logs_enabled(self) -> bool:
+        """Whether container-operation logging is enabled.
+
+        The project's th_config.enable_container_logs, when explicitly set,
+        overrides the instance-wide ENABLE_CONTAINER_LOGS env var.
+        """
+        override = get_th_config_value(self._safe_config(), "enable_container_logs")
+        if override is not None:
+            return bool(override)
+        return settings.ENABLE_CONTAINER_LOGS
 
     async def _display_step_logs(self) -> None:
         """Display logs that were captured during the current step."""
@@ -185,13 +260,13 @@ class PythonTestCase(TestCase, UserPromptSupport):
 
             if step_logs:
                 # Send logs in batches to avoid overwhelming the UI
-                for i in range(0, len(step_logs), LOG_BATCH_SIZE):
-                    batch = step_logs[i : i + LOG_BATCH_SIZE]
+                for i in range(0, len(step_logs), REPLAY_LOG_BATCH_SIZE):
+                    batch = step_logs[i : i + REPLAY_LOG_BATCH_SIZE]
                     for line in batch:
-                        logger.log(PYTHON_TEST_LEVEL, line)
-                    # Small delay between batches to allow UI to process
-                    if i + LOG_BATCH_SIZE < len(step_logs):
-                        await sleep(LOG_BATCH_DELAY)
+                        logger.log(PYTHON_TEST_LEVEL, format_native_log_line(line))
+                    # Brief yield between batches so other tasks can run
+                    if i + REPLAY_LOG_BATCH_SIZE < len(step_logs):
+                        await sleep(REPLAY_LOG_YIELD_DELAY)
 
                 # Update last logged position with the end position from extraction
                 if end_pos > self._last_logged_position:
@@ -254,6 +329,9 @@ class PythonTestCase(TestCase, UserPromptSupport):
     ) -> tuple[list[str], int]:
         """Extract logs for a specific test step from the full log content.
 
+        Includes any output between the last logged position and this step's
+        marker (pre-step setup output, skipped steps), so nothing is dropped.
+
         Args:
             content: Full content of the test output file
             step_name: The step name (as passed to step_start) to extract logs for
@@ -280,13 +358,21 @@ class PythonTestCase(TestCase, UserPromptSupport):
             STEP_MARKER_PREFIX, start_idx + len(current_step_marker)
         )
 
-        # Extract the section between current and next step
+        # Extract from the cursor (not from this step's marker) up to the next
+        # step's marker. Starting at the marker dropped everything between the
+        # cursor and the marker for good: the output the test produces before
+        # its first step (e.g. the setup/device attribute dump, tens of
+        # thousands of lines on large DUTs) and the output of any step that
+        # was skipped, since the cursor then jumps past it and
+        # _log_remaining_content() only recovers what follows the last step.
+        # When the marker sits at the cursor (the usual case) this is the same
+        # section as before.
         if next_idx != -1:
-            step_content = content[start_idx:next_idx]
+            step_content = content[self._last_logged_position : next_idx]
             end_pos = next_idx
         else:
             # Last step, extract until end of content
-            step_content = content[start_idx:]
+            step_content = content[self._last_logged_position :]
             end_pos = len(content)
 
         # Split into lines and return with end position
@@ -297,7 +383,7 @@ class PythonTestCase(TestCase, UserPromptSupport):
     ) -> None:
         # Display logs captured during this step before marking as failure
         # only if real-time logging is enabled
-        if settings.ENABLE_REALTIME_PYTHON_TEST_LOGS:
+        if self._realtime_logs_enabled():
             await self._display_step_logs()
 
         failure_msg = "Python test step failure"
@@ -490,11 +576,20 @@ class PythonTestCase(TestCase, UserPromptSupport):
     async def setup(self) -> None:
         logger.info("Test Setup")
 
+        # Legacy/mandatory tests prompt the user about commissioning, so only
+        # tests that are always auto commissioned are announced here.
+        if self.python_test.python_test_type == PythonTestType.COMMISSIONING:
+            logger.log(
+                COMMISSIONING_LEVEL,
+                f"{AUTO_COMMISSION_PREFIX} The TH commissions the DUT for this test "
+                "(Python Testing Suite - Auto commissioning).",
+            )
+
     async def cleanup(self) -> None:
         logger.info("Test Cleanup")
         # Log any remaining content that wasn't captured by steps
         # only if real-time logging is enabled
-        if settings.ENABLE_REALTIME_PYTHON_TEST_LOGS:
+        if self._realtime_logs_enabled():
             await self._log_remaining_content()
         else:
             # Use batch logging when real-time logging is disabled
@@ -540,12 +635,12 @@ class PythonTestCase(TestCase, UserPromptSupport):
                     # unbroken call, so a large backlog doesn't monopolize the
                     # event loop for an extended stretch in one go.
                     remaining_lines = remaining_content.split("\n")
-                    for i in range(0, len(remaining_lines), LOG_BATCH_SIZE):
-                        batch = remaining_lines[i : i + LOG_BATCH_SIZE]
+                    for i in range(0, len(remaining_lines), REPLAY_LOG_BATCH_SIZE):
+                        batch = remaining_lines[i : i + REPLAY_LOG_BATCH_SIZE]
                         for line in batch:
-                            logger.log(PYTHON_TEST_LEVEL, line)
-                        if i + LOG_BATCH_SIZE < len(remaining_lines):
-                            await sleep(LOG_BATCH_DELAY)
+                            logger.log(PYTHON_TEST_LEVEL, format_native_log_line(line))
+                        if i + REPLAY_LOG_BATCH_SIZE < len(remaining_lines):
+                            await sleep(REPLAY_LOG_YIELD_DELAY)
                     logger.info("---- End of remaining logs ----")
 
             # Mark as logged to prevent duplicate calls
@@ -589,14 +684,18 @@ class PythonTestCase(TestCase, UserPromptSupport):
                 # starts.
                 batch_count = 0
                 for line in f:
-                    logger.log(PYTHON_TEST_LEVEL, line.rstrip("\n"))
+                    logger.log(
+                        PYTHON_TEST_LEVEL, format_native_log_line(line.rstrip("\n"))
+                    )
                     batch_count += 1
-                    if batch_count >= LOG_BATCH_SIZE:
+                    if batch_count >= REPLAY_LOG_BATCH_SIZE:
                         batch_count = 0
                         # Yield to the event loop between batches, so a
                         # large file doesn't monopolize it for an extended
-                        # stretch in one go.
-                        await sleep(LOG_BATCH_DELAY)
+                        # stretch in one go. A tiny real delay rather than
+                        # sleep(0): see REPLAY_LOG_YIELD_DELAY's definition
+                        # for why sleep(0) isn't enough here.
+                        await sleep(REPLAY_LOG_YIELD_DELAY)
             logger.info("---- End of Python test logs ----")
         except (IOError, OSError) as e:
             logger.warning(f"Failed to read test output file: {e}")
@@ -632,9 +731,38 @@ class PythonTestCase(TestCase, UserPromptSupport):
             # Generate the command argument by getting the test_parameters from
             # project configuration
             # comissioning method is omitted because it's handled by the test suite
+            config = TestEnvironmentConfigMatter(**self.config)
+
+            # For COMMISSIONING tests running under CommissioningPythonTestSuite with
+            # an NFC pairing mode, qr-code in test_parameters must be dropped —
+            # the onboarding data comes from the NFC tag. For NO_COMMISSIONING tests
+            # like TC_DD_1_5, qr-code is a legitimate input and must be preserved.
+            pairing_mode = config.dut_config.pairing_mode
+            if (
+                self.python_test.python_test_type == PythonTestType.COMMISSIONING
+                and pairing_mode in NFC_PAIRING_MODES
+                and config.test_parameters
+                and "qr-code" in config.test_parameters
+            ):
+                logger.warning(
+                    f"pairing_mode is {pairing_mode}: qr-code in test_parameters is"
+                    " ignored for Python Testing Suite - Auto commissioning."
+                    "Onboarding data is read from the NFC tag."
+                )
+                config = config.copy(
+                    update={
+                        "test_parameters": {
+                            k: v
+                            for k, v in config.test_parameters.items()
+                            if k != "qr-code"
+                        }
+                    }
+                )
+
             command_arguments = await generate_command_arguments(
-                config=TestEnvironmentConfigMatter(**self.config),
+                config=config,
                 omit_commissioning_method=True,
+                runner_options=self.runner_options,
             )
             command.extend(command_arguments)
 
@@ -646,6 +774,7 @@ class PythonTestCase(TestCase, UserPromptSupport):
                 prefix=EXECUTABLE,
                 is_stream=True,
                 is_socket=True,
+                enable_container_logs=self._container_logs_enabled(),
             )
             self.test_socket = exec_result.socket
 
@@ -665,14 +794,14 @@ class PythonTestCase(TestCase, UserPromptSupport):
                 logger.error(f"Failed to initialize test output path: {e}")
                 self.file_output_path = None
 
-            while ((update := test_runner_hooks.update_test()) is not None) or (
-                not test_runner_hooks.is_finished()
-            ):
-                if not update:
-                    await sleep(0.0001)
-                    continue
-
-                await self.__handle_update(update)
+            while True:
+                update, finished = test_runner_hooks.get_update()
+                if update:
+                    await self.__handle_update(update)
+                elif finished:
+                    break
+                else:
+                    await sleep(0.2)
 
             # Step: Show test logs
             if self.current_test_step_index < len(self.test_steps) - 1:
@@ -680,7 +809,7 @@ class PythonTestCase(TestCase, UserPromptSupport):
 
             # Check for any remaining logs that weren't captured by steps
             # or show all logs if real-time logging is disabled
-            if settings.ENABLE_REALTIME_PYTHON_TEST_LOGS:
+            if self._realtime_logs_enabled():
                 await self._log_remaining_content()
             else:
                 # Use batch logging when real-time logging is disabled
@@ -735,6 +864,13 @@ class NoCommissioningPythonTestCase(PythonTestCase):
         await super().setup()
 
         logger.info("Setup -  No Commissioning Python Test Case")
+        logger.log(
+            COMMISSIONING_LEVEL,
+            f"{NO_AUTO_COMMISSION_PREFIX} The TH will NOT commission the DUT for this "
+            "test, and will not ask whether to commission or reuse an existing "
+            "commissioning (Python Testing Suite - No auto commissioning). Make sure "
+            "the DUT is in the state this test requires before it starts.",
+        )
 
 
 class LegacyPythonTestCase(PythonTestCase):
@@ -773,7 +909,11 @@ class LegacyPythonTestCase(PythonTestCase):
                 ):
                     logger.info("User chose prompt option YES")
                     user_response = await prompt_for_commissioning_mode(
-                        self, logger, None, self.cancel
+                        self,
+                        logger,
+                        None,
+                        self.cancel,
+                        dut_hint=dut_commissioning_hint(self.config),
                     )
                     if user_response == PromptOption.FAIL:
                         raise DUTCommissioningError(
@@ -782,7 +922,9 @@ class LegacyPythonTestCase(PythonTestCase):
                         )
 
                     logger.info("Commission DUT")
-                    await commission_device(config, logger)
+                    await commission_device(
+                        config, logger, runner_options=self.runner_options
+                    )
 
             case PromptOption.FAIL:
                 logger.info("User chose prompt option NO")
@@ -797,6 +939,5 @@ class LegacyPythonTestCase(PythonTestCase):
 
             case _:
                 raise ValueError(
-                    f"Received unknown prompt option for \
-                        commissioning step: {prompt_response.response}"
+                    prompt_response.unexpected_response_message("commissioning step")
                 )

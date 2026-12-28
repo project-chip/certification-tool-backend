@@ -14,9 +14,11 @@
 # limitations under the License.
 #
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional, cast
 
 from loguru import logger
+
+from app.test_engine.models.test_declarations import TestCollectionDeclaration
 
 from ..models.matter_test_models import MatterTestType
 from ..models.sdk_test_folder import SDKTestFolder
@@ -152,3 +154,17 @@ def custom_yaml_test_collection(
         return None
 
     return collection
+
+
+def declared_parameter_names(
+    collections: Iterable[Optional[TestCollectionDeclaration]],
+) -> frozenset[str]:
+    """Names of the config entries declared by the YAML tests in the collections."""
+    names: set[str] = set()
+    for collection in collections:
+        if collection is None:
+            continue
+        for suite in collection.test_suites.values():
+            for case in suite.test_cases.values():
+                names.update(cast(YamlCaseDeclaration, case).class_ref.yaml_test.config)
+    return frozenset(names)

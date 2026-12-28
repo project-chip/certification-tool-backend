@@ -112,6 +112,47 @@ class TestScriptManager(object, metaclass=Singleton):
             logging.error(f"Failed to initialize Python tests: {e}")
             raise
 
+    async def rescan(self) -> None:
+        """
+        Re-run test collection discovery/registration in-process.
+
+        This re-generates the Python test JSON files (picking up side-loaded
+        additions/edits to custom test scripts) and re-discovers all test
+        collections, without requiring a backend restart.
+
+        If rescanning fails, the previously loaded test collections are kept
+        so the backend remains usable, and the error is re-raised for the
+        caller to report.
+        """
+        previous_test_collections = self.test_collections
+
+        try:
+            # This import only fails with ImportError when the python_testing
+            # package itself doesn't expose initialize_python_tests (e.g.
+            # DRY_RUN mode, where .test_manager is never imported). It must
+            # stay isolated from the call below: an ImportError raised while
+            # *running* initialize_python_tests() (e.g. a bad import in a
+            # side-loaded script) means initialization genuinely failed and
+            # must trigger the rollback in the except block further down,
+            # not be mistaken for "module not available".
+            from test_collections.matter.sdk_tests.support.python_testing import (
+                initialize_python_tests,
+            )
+        except ImportError as e:
+            logging.warning(f"Python testing module not available: {e}")
+            self.test_collections = self._discover_test_collections()
+            return
+
+        try:
+            await initialize_python_tests()
+            self.test_collections = self._discover_test_collections()
+            self._python_tests_initialized = True
+
+        except Exception as e:
+            logging.error(f"Failed to rescan test collections: {e}")
+            self.test_collections = previous_test_collections
+            raise
+
     def _discover_test_collections(self) -> dict[str, TestCollectionDeclaration]:
         if "pytest" in sys.modules:
             # In test environment, discover all collections (same as conftest.py)
@@ -328,8 +369,8 @@ class TestScriptManager(object, metaclass=Singleton):
                 test_case_execution.public_id,
                 test_suite_declaration=test_suite_declaration,
             )
-            TestCaseClass = test_case_declaration.class_ref
-            test_case = TestCaseClass(test_case_execution=test_case_execution)
+            test_case_class = test_case_declaration.class_ref
+            test_case = test_case_class(test_case_execution=test_case_execution)
             self.create_pending_teststeps_execution(db, test_case, test_case_execution)
             test_suite.test_cases.append(test_case)
 

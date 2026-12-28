@@ -18,14 +18,21 @@ from pydantic import BaseSettings
 
 class MatterSettings(BaseSettings):
     # Test Engine Config
-    CHIP_TOOL_TRACE: bool = True
+    # Verbose byte-level protocol trace-decode logging from chip-tool
+    # (--trace_decode 1). Off by default: it emits hundreds of log lines per
+    # commissioning, and synchronously logging that volume can stall the
+    # backend event loop (loguru's enqueue=True sinks apply backpressure once
+    # their queue fills faster than stdout/file can drain it). Opt back in via
+    # the CHIP_TOOL_TRACE env var when the detailed trace is needed for
+    # debugging.
+    CHIP_TOOL_TRACE: bool = False
     SDK_CONTAINER_NAME: str = "th-sdk"
 
     # SDK Docker Image
     SDK_DOCKER_IMAGE: str = "connectedhomeip/chip-cert-bins"
-    SDK_DOCKER_TAG: str = "e91ea83caae4adb1871aa4bbe93c4be2dd9e1abf"
+    SDK_DOCKER_TAG: str = "267e7397b18760ec305e6453cec64a3c65c179a0"
     # SDK SHA: used to fetch tests (YAML and Python) from SDK.
-    SDK_SHA: str = "e91ea83caae4adb1871aa4bbe93c4be2dd9e1abf"
+    SDK_SHA: str = "267e7397b18760ec305e6453cec64a3c65c179a0"
 
     class Config:
         case_sensitive = True
