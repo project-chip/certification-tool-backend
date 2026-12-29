@@ -1341,6 +1341,7 @@ async def test_validate_test_parameters_rejects_unknown_option() -> None:
 @pytest.mark.asyncio
 async def test_validate_test_parameters_suggests_close_match() -> None:
     with pytest.raises(InvalidTestParametersError, match="did you mean '--timeout'"):
+        # cspell:disable-next-line
         await validate_test_parameters(_runner_help_container(), {"timeuot": "5"})
 
 

@@ -123,6 +123,7 @@ def test_describe_invalid_test_parameters_exact_name_beats_longer_options() -> N
 
 
 @pytest.mark.parametrize(
+    # cspell:disable-next-line
     "name", ["timeuot", "int_arg", "intarg", "enable-spec-errata-ci-only-dissallowed"]
 )
 def test_describe_invalid_test_parameters_suggests_close_match(name: str) -> None:

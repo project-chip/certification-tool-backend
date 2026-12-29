@@ -73,9 +73,9 @@ class TestRunExecution(Base):
         order_by="TestRunLogEntry.seq",
         collection_class=ordering_list("seq"),
         cascade="all, delete-orphan",
-        # A run can have hundreds of thousands of entries; let the FK's ON
-        # DELETE CASCADE remove them in one statement instead of loading the
-        # whole collection to issue a DELETE per row.
+        # A run can have hundreds of thousands of entries; let the foreign
+        # key's ON DELETE CASCADE remove them in one statement instead of
+        # loading the whole collection to issue a DELETE per row.
         passive_deletes=True,
     )
 

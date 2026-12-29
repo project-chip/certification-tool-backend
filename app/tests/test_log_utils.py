@@ -532,6 +532,7 @@ def _sections(text: str) -> Dict[str, List[str]]:
 def test_chunk_text_groups_parts_into_chunks() -> None:
     chunks = list(log_utils.chunk_text(["aaaa", "bbbb", "cc", "é"], chunk_size=6))
 
+    # cspell:disable-next-line
     assert chunks == [b"aaaabbbb", "ccé".encode()]
 
 
