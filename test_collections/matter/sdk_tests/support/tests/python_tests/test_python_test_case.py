@@ -16,16 +16,23 @@
 # flake8: noqa
 # Ignore flake8 check for this file
 from pathlib import Path
-from typing import Any, Optional, Type
+from typing import Any, List, Optional, Type
 from unittest import mock
 
 import pytest
 
+from app.constants.shared_constants import DutPairingModeEnum
 from app.models.project import Project
 from app.models.test_case_execution import TestCaseExecution
 from app.models.test_run_execution import TestRunExecution
 from app.models.test_suite_execution import TestSuiteExecution
-from app.test_engine.logger import PYTHON_TEST_LEVEL, test_engine_logger
+from app.test_engine.logger import (
+    AUTO_COMMISSION_PREFIX,
+    COMMISSIONING_LEVEL,
+    NO_AUTO_COMMISSION_PREFIX,
+    PYTHON_TEST_LEVEL,
+    test_engine_logger,
+)
 
 from ...models.matter_test_models import MatterTestStep, MatterTestType
 from ...python_testing.models import PythonTestCase
@@ -540,6 +547,402 @@ async def test_no_commissioning_python_test_case_does_not_prompt_commissioning_m
         mock_prompt_commissioning.assert_not_called()
 
 
+def _commissioning_log_messages(logger_log: mock.MagicMock) -> list[str]:
+    return [
+        call.args[1]
+        for call in logger_log.call_args_list
+        if call.args and call.args[0] == COMMISSIONING_LEVEL
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_commissioning_python_test_case_logs_no_auto_commission_message() -> (
+    None
+):
+    """NoCommissioningPythonTestCase.setup() must clearly state the TH will NOT
+    commission the DUT, using the dedicated COMMISSIONING level and a plain-text
+    prefix."""
+    test = python_test_instance(
+        name="TC-IDM-13.1",
+        path=Path("path"),
+        python_test_type=PythonTestType.NO_COMMISSIONING,
+    )
+    test_case = NoCommissioningPythonTestCase.class_factory(  # type: ignore
+        test=test, python_test_version="version", mandatory=False
+    )(TestCaseExecution())
+
+    with mock.patch.object(test_engine_logger, "log") as logger_log:
+        await test_case.setup()
+
+    messages = _commissioning_log_messages(logger_log)
+    assert len(messages) == 1
+    assert messages[0].startswith(NO_AUTO_COMMISSION_PREFIX)
+    assert "NOT commission" in messages[0]
+
+
+@pytest.mark.asyncio
+async def test_commissioning_python_test_case_logs_auto_commission_message() -> None:
+    """Auto commissioned tests log the opposite message, so both cases are
+    visibly distinct."""
+    test = python_test_instance(
+        name="TC-ACE-1.1",
+        path=Path("path"),
+        python_test_type=PythonTestType.COMMISSIONING,
+    )
+    test_case = PythonTestCase.class_factory(  # type: ignore
+        test=test, python_test_version="version", mandatory=False
+    )(TestCaseExecution())
+
+    with mock.patch.object(test_engine_logger, "log") as logger_log:
+        await test_case.setup()
+
+    messages = _commissioning_log_messages(logger_log)
+    assert len(messages) == 1
+    assert messages[0].startswith(AUTO_COMMISSION_PREFIX)
+    assert not messages[0].startswith(NO_AUTO_COMMISSION_PREFIX)
+
+
+@pytest.mark.asyncio
+async def test_legacy_python_test_case_does_not_log_commissioning_mode_message() -> (
+    None
+):
+    """Legacy tests prompt the user about commissioning, so no AUTO/NO-AUTO
+    message is logged for them."""
+    test = python_test_instance(
+        name="TC-LEG-1.1",
+        path=Path("path"),
+        python_test_type=PythonTestType.LEGACY,
+    )
+    test_case = LegacyPythonTestCase.class_factory(  # type: ignore
+        test=test, python_test_version="version", mandatory=False
+    )(TestCaseExecution())
+
+    with mock.patch.object(test_engine_logger, "log") as logger_log, mock.patch.object(
+        LegacyPythonTestCase, "prompt_about_commissioning"
+    ):
+        await test_case.setup()
+
+    assert _commissioning_log_messages(logger_log) == []
+
+
+# ---------------------------------------------------------------------------
+# Helpers for qr-code / NFC execute() tests
+# ---------------------------------------------------------------------------
+
+NFC_PROJECT_CONFIG = {
+    "network": {
+        "wifi": {"ssid": "test_ssid", "password": "test_password"},
+        "thread": {
+            "operational_dataset_hex": "0e080000000000010000000300001235",
+        },
+    },
+    "dut_config": {
+        "pairing_mode": DutPairingModeEnum.NFC_WIFI.value,
+        "chip_use_paa_certs": False,
+        "trace_log": True,
+    },
+    "test_parameters": {
+        "qr-code": "MT:Y.K90SO527JA0648G00",
+        "paa-trust-store-path": "/paa-root-certs",
+    },
+}
+
+ON_NETWORK_PROJECT_CONFIG = {
+    "network": {
+        "wifi": {"ssid": "test_ssid", "password": "test_password"},
+        "thread": {
+            "operational_dataset_hex": "0e080000000000010000000300001235",
+        },
+    },
+    "dut_config": {
+        "discriminator": "3840",
+        "setup_code": "20202021",
+        "pairing_mode": DutPairingModeEnum.ON_NETWORK.value,
+        "chip_use_paa_certs": False,
+        "trace_log": True,
+    },
+    "test_parameters": {
+        "qr-code": "MT:Y.K90SO527JA0648G00",
+        "paa-trust-store-path": "/paa-root-certs",
+    },
+}
+
+
+def _make_test_case_with_config(
+    project_config: dict,
+    python_test_type: PythonTestType,
+) -> PythonTestCase:
+    project = Project(name="test_project")
+    project.config = project_config
+
+    test_run_execution = TestRunExecution()
+    test_run_execution.project = project
+
+    test_suite_execution = TestSuiteExecution()
+    test_suite_execution.test_run_execution = test_run_execution
+
+    test_case_execution = TestCaseExecution()
+    test_case_execution.test_suite_execution = test_suite_execution
+
+    test = python_test_instance(
+        name="TC-Test-1.1",
+        path=Path("sdk/TC_Test_1_1.py"),
+        class_name="TC_Test_1_1",
+        python_test_type=python_test_type,
+    )
+
+    case_class = (
+        NoCommissioningPythonTestCase
+        if python_test_type == PythonTestType.NO_COMMISSIONING
+        else PythonTestCase
+    )
+
+    return case_class.class_factory(  # type: ignore
+        test=test,
+        python_test_version="version",
+        mandatory=False,
+    )(test_case_execution)
+
+
+@pytest.mark.asyncio
+async def test_execute_commissioning_nfc_drops_qr_code() -> None:
+    """COMMISSIONING test with NFC pairing: qr-code must be stripped from
+    test_parameters before being forwarded to generate_command_arguments."""
+    test_case = _make_test_case_with_config(
+        NFC_PROJECT_CONFIG, PythonTestType.COMMISSIONING
+    )
+
+    captured_configs: List[Any] = []
+
+    async def _capture_config(
+        config: Any,
+        omit_commissioning_method: bool = False,
+        runner_options: Any = None,
+    ) -> List[str]:
+        captured_configs.append(config)
+        return []
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".generate_command_arguments",
+        side_effect=_capture_config,
+    ), mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".SDKContainer"
+    ) as mock_sdk_container_cls, mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".BaseManager"
+    ):
+        mock_sdk_container = mock.MagicMock()
+        mock_sdk_container_cls.return_value = mock_sdk_container
+        mock_exec_result = mock.MagicMock()
+        mock_exec_result.socket = mock.MagicMock()
+        mock_sdk_container.send_command.return_value = mock_exec_result
+        mock_sdk_container.pics_file_created = False
+
+        with mock.patch(
+            "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+            ".SDKPythonTestRunnerHooks",
+        ):
+            try:
+                await test_case.execute()
+            except Exception:
+                pass
+
+    assert len(captured_configs) == 1
+    assert "qr-code" not in (captured_configs[0].test_parameters or {})
+    assert "paa-trust-store-path" in (captured_configs[0].test_parameters or {})
+
+
+@pytest.mark.asyncio
+async def test_execute_no_commissioning_nfc_preserves_qr_code() -> None:
+    """NO_COMMISSIONING test (e.g. TC_DD_1_5) with NFC pairing: qr-code must be
+    preserved in test_parameters because the test uses it as a direct input."""
+    test_case = _make_test_case_with_config(
+        NFC_PROJECT_CONFIG, PythonTestType.NO_COMMISSIONING
+    )
+
+    captured_configs: List[Any] = []
+
+    async def _capture_config(
+        config: Any,
+        omit_commissioning_method: bool = False,
+        runner_options: Any = None,
+    ) -> List[str]:
+        captured_configs.append(config)
+        return []
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".generate_command_arguments",
+        side_effect=_capture_config,
+    ), mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".SDKContainer"
+    ) as mock_sdk_container_cls, mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".BaseManager"
+    ):
+        mock_sdk_container = mock.MagicMock()
+        mock_sdk_container_cls.return_value = mock_sdk_container
+        mock_exec_result = mock.MagicMock()
+        mock_exec_result.socket = mock.MagicMock()
+        mock_sdk_container.send_command.return_value = mock_exec_result
+        mock_sdk_container.pics_file_created = False
+
+        with mock.patch(
+            "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+            ".SDKPythonTestRunnerHooks",
+        ):
+            try:
+                await test_case.execute()
+            except Exception:
+                pass
+
+    assert len(captured_configs) == 1
+    assert "qr-code" in (captured_configs[0].test_parameters or {})
+
+
+@pytest.mark.asyncio
+async def test_execute_commissioning_non_nfc_preserves_qr_code() -> None:
+    """COMMISSIONING test with non-NFC pairing: qr-code must not be dropped
+    since it is not an NFC commissioning flow."""
+    test_case = _make_test_case_with_config(
+        ON_NETWORK_PROJECT_CONFIG, PythonTestType.COMMISSIONING
+    )
+
+    captured_configs: List[Any] = []
+
+    async def _capture_config(
+        config: Any,
+        omit_commissioning_method: bool = False,
+        runner_options: Any = None,
+    ) -> List[str]:
+        captured_configs.append(config)
+        return []
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".generate_command_arguments",
+        side_effect=_capture_config,
+    ), mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".SDKContainer"
+    ) as mock_sdk_container_cls, mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".BaseManager"
+    ):
+        mock_sdk_container = mock.MagicMock()
+        mock_sdk_container_cls.return_value = mock_sdk_container
+        mock_exec_result = mock.MagicMock()
+        mock_exec_result.socket = mock.MagicMock()
+        mock_sdk_container.send_command.return_value = mock_exec_result
+        mock_sdk_container.pics_file_created = False
+
+        with mock.patch(
+            "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+            ".SDKPythonTestRunnerHooks",
+        ):
+            try:
+                await test_case.execute()
+            except Exception:
+                pass
+
+    assert len(captured_configs) == 1
+    assert "qr-code" in (captured_configs[0].test_parameters or {})
+
+
+def _instance_with_project_config(project_config: dict) -> PythonTestCase:
+    """Build a PythonTestCase instance whose `.config` resolves to project_config."""
+    project = Project(name="test_project")
+    project.config = project_config
+
+    test_run_execution = TestRunExecution()
+    test_run_execution.project = project
+
+    test_suite_execution = TestSuiteExecution()
+    test_suite_execution.test_run_execution = test_run_execution
+
+    test_case_execution = TestCaseExecution()
+    test_case_execution.test_suite_execution = test_suite_execution
+
+    test = python_test_instance()
+    case_class: Type[PythonTestCase] = PythonTestCase.class_factory(
+        test=test, python_test_version="version", mandatory=False
+    )
+    return case_class(test_case_execution)
+
+
+@pytest.mark.parametrize(
+    "th_config_value, env_value, expected",
+    [
+        (True, False, True),  # config override True beats env False
+        (False, True, False),  # config override False beats env True
+        (None, True, True),  # unset config defers to env True
+        (None, False, False),  # unset config defers to env False
+    ],
+)
+def test_realtime_logs_enabled_matrix(
+    th_config_value: Optional[bool], env_value: bool, expected: bool
+) -> None:
+    instance = _instance_with_project_config(
+        {"th_config": {"enable_realtime_python_test_logs": th_config_value}}
+    )
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".settings"
+    ) as mock_settings:
+        mock_settings.ENABLE_REALTIME_PYTHON_TEST_LOGS = env_value
+        assert instance._realtime_logs_enabled() is expected
+
+
+def test_realtime_logs_enabled_defers_to_env_when_th_config_absent() -> None:
+    instance = _instance_with_project_config({})
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".settings"
+    ) as mock_settings:
+        mock_settings.ENABLE_REALTIME_PYTHON_TEST_LOGS = True
+        assert instance._realtime_logs_enabled() is True
+
+
+@pytest.mark.parametrize(
+    "th_config_value, env_value, expected",
+    [
+        (True, False, True),  # config override True beats env False
+        (False, True, False),  # config override False beats env True
+        (None, True, True),  # unset config defers to env True
+        (None, False, False),  # unset config defers to env False
+    ],
+)
+def test_container_logs_enabled_matrix(
+    th_config_value: Optional[bool], env_value: bool, expected: bool
+) -> None:
+    instance = _instance_with_project_config(
+        {"th_config": {"enable_container_logs": th_config_value}}
+    )
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".settings"
+    ) as mock_settings:
+        mock_settings.ENABLE_CONTAINER_LOGS = env_value
+        assert instance._container_logs_enabled() is expected
+
+
+def test_container_logs_enabled_defers_to_env_when_th_config_absent() -> None:
+    instance = _instance_with_project_config({})
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".settings"
+    ) as mock_settings:
+        mock_settings.ENABLE_CONTAINER_LOGS = True
+        assert instance._container_logs_enabled() is True
+
+
 def test_extract_logs_for_step_matches_composite_label() -> None:
     """Regression test for issue #1072: composite/alphanumeric step labels
     (e.g. from privilege-level loops such as TC-ACE-2.4) must be matched
@@ -615,6 +1018,89 @@ def test_extract_logs_for_step_uses_cursor_not_first_occurrence() -> None:
     assert "second pass" in second_logs
     assert not any("first pass" in line for line in second_logs)
     assert second_end == len(content)
+
+
+def test_extract_logs_for_step_includes_output_before_first_marker() -> None:
+    """Regression test: output produced before the first step's marker (test
+    setup, e.g. a device attribute dump) must be included in the first step's
+    logs. It used to be dropped for good, so real-time logging showed far
+    fewer lines than batch logging for the same test."""
+    test = python_test_instance()
+    case_class: Type[PythonTestCase] = PythonTestCase.class_factory(
+        test=test, python_test_version="version", mandatory=False
+    )
+    instance = case_class(TestCaseExecution())
+
+    content = (
+        "setup line 1\n"
+        "setup line 2\n"
+        "***** Test Step 1 : first description\n"
+        "line1\n"
+        "***** Test Step 2 : second description\n"
+        "line2\n"
+    )
+
+    step_logs, end_pos = instance._extract_logs_for_step(
+        content, "1 : first description"
+    )
+
+    assert step_logs[:2] == ["setup line 1", "setup line 2"]
+    assert "line1" in step_logs
+    assert not any("line2" in line for line in step_logs)
+    assert end_pos == content.index("***** Test Step 2 : second description")
+
+
+def test_extract_logs_for_step_includes_output_of_skipped_step() -> None:
+    """Output of a step that never displayed its own logs (e.g. it was
+    skipped) must not be lost when the cursor moves on to a later step."""
+    test = python_test_instance()
+    case_class: Type[PythonTestCase] = PythonTestCase.class_factory(
+        test=test, python_test_version="version", mandatory=False
+    )
+    instance = case_class(TestCaseExecution())
+
+    content = (
+        "***** Test Step 1 : first\n"
+        "line1\n"
+        "***** Test Step 2 : skipped\n"
+        "skipped line\n"
+        "***** Test Step 3 : third\n"
+        "line3\n"
+    )
+    _, first_end = instance._extract_logs_for_step(content, "1 : first")
+    instance._last_logged_position = first_end
+
+    step_logs, end_pos = instance._extract_logs_for_step(content, "3 : third")
+
+    assert "skipped line" in step_logs
+    assert "line3" in step_logs
+    assert end_pos == len(content)
+
+
+def test_extract_logs_for_step_covers_whole_file_exactly_once() -> None:
+    """Extracting every step in order must reproduce the file exactly: no
+    line dropped, none duplicated."""
+    test = python_test_instance()
+    case_class: Type[PythonTestCase] = PythonTestCase.class_factory(
+        test=test, python_test_version="version", mandatory=False
+    )
+    instance = case_class(TestCaseExecution())
+
+    content = (
+        "pre 1\npre 2\n"
+        "***** Test Step 1 : a\nl1\n"
+        "***** Test Step 2 : b\nl2\nl2b\n"
+        "***** Test Step 3 : c\nl3\n"
+    )
+    logged: list[str] = []
+    for name in ("1 : a", "2 : b", "3 : c"):
+        logs, end_pos = instance._extract_logs_for_step(content, name)
+        logged.extend(logs)
+        instance._last_logged_position = end_pos
+
+    assert instance._last_logged_position == len(content)
+    for expected in ("pre 1", "pre 2", "l1", "l2", "l2b", "l3"):
+        assert logged.count(expected) == 1
 
 
 def test_step_start_stores_step_name() -> None:
@@ -780,3 +1266,146 @@ def test_read_file_incrementally_handles_split_utf8_character(tmp_path: Path) ->
     output_file.write_bytes(full_bytes)
     second_read = instance._read_file_incrementally()
     assert second_read == full_text
+
+
+def test_test_stop_logs_failure_reason() -> None:
+    test = python_test_instance()
+    case_class: Type[PythonTestCase] = PythonTestCase.class_factory(
+        test=test, python_test_version="version", mandatory=False
+    )
+    instance = case_class(TestCaseExecution())
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".logger"
+    ) as mock_logger:
+        instance.test_stop(exception="TestFailure: PQCDA not set", duration=1)
+
+    assert instance.test_stop_called
+    mock_logger.warning.assert_called_once_with(
+        "Python test failure reason: TestFailure: PQCDA not set"
+    )
+
+
+def test_test_stop_without_exception_does_not_log_failure() -> None:
+    test = python_test_instance()
+    case_class: Type[PythonTestCase] = PythonTestCase.class_factory(
+        test=test, python_test_version="version", mandatory=False
+    )
+    instance = case_class(TestCaseExecution())
+
+    with mock.patch(
+        "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+        ".logger"
+    ) as mock_logger:
+        instance.test_stop(exception=None, duration=1)
+
+    assert instance.test_stop_called
+    mock_logger.warning.assert_not_called()
+
+
+def test_picklable_exception_hooks_sends_string_and_forwards_other_calls() -> None:
+    import importlib.util
+    import sys
+
+    path = (
+        Path(__file__).parents[2]
+        / "python_testing/models/rpc_client/test_harness_client.py"
+    )
+    stubs = {
+        name: mock.MagicMock()
+        for name in (
+            "matter",
+            "matter.logging",
+            "matter.testing",
+            "matter.testing.CommissioningPreTest",
+            "matter.testing.matter_testing",
+            "matter.testing.runner",
+        )
+    }
+    with mock.patch.dict(sys.modules, stubs):
+        spec = importlib.util.spec_from_file_location("th_client_under_test", path)
+        assert spec and spec.loader
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+    proxy = mock.MagicMock()
+    hooks = module.PicklableExceptionHooks(proxy)
+
+    hooks.test_stop(exception=ValueError("boom"), duration=3)
+    proxy.test_stop.assert_called_once_with(exception="ValueError: boom", duration=3)
+
+    # mobly-style signal: use `details` instead of the noisy str()
+    class FakeSignal(Exception):
+        details = "real assertion failure"
+
+        def __str__(self) -> str:
+            return "real assertion failure\nExtras: {}"
+
+    proxy.test_stop.reset_mock()
+    hooks.test_stop(exception=FakeSignal(), duration=5)
+    proxy.test_stop.assert_called_once_with(
+        exception="FakeSignal: real assertion failure", duration=5
+    )
+
+    proxy.test_stop.reset_mock()
+    hooks.test_stop(exception=None, duration=4)
+    proxy.test_stop.assert_called_once_with(exception=None, duration=4)
+
+    hooks.step_start("step")
+    proxy.step_start.assert_called_once_with("step")
+
+
+NATIVE_LINE = "\x1b[0;32m[1794955401.307] [35:44] [EM] >>> message\x1b[0m"
+FORMATTED_LINE = "[MatterTest] 11-17 22:43:21.307 INFO >>> message"
+TEST_CASE_LOGGER = (
+    "test_collections.matter.sdk_tests.support.python_testing.models.test_case"
+    ".logger"
+)
+
+
+def _test_case_instance(output_file: Path) -> PythonTestCase:
+    test = python_test_instance()
+    case_class: Type[PythonTestCase] = PythonTestCase.class_factory(
+        test=test, python_test_version="version", mandatory=False
+    )
+    instance = case_class(TestCaseExecution())
+    instance.file_output_path = output_file
+    return instance
+
+
+@pytest.mark.asyncio
+async def test_display_step_logs_formats_native_log_lines(tmp_path: Path) -> None:
+    output_file = tmp_path / "test_output.txt"
+    output_file.write_text(f"***** Test Step 1 : first\n{NATIVE_LINE}")
+    instance = _test_case_instance(output_file)
+    instance.current_python_step_name = "1"
+
+    with mock.patch(TEST_CASE_LOGGER) as mock_logger:
+        await instance._display_step_logs()
+
+    mock_logger.log.assert_any_call(PYTHON_TEST_LEVEL, FORMATTED_LINE)
+
+
+@pytest.mark.asyncio
+async def test_log_remaining_content_formats_native_log_lines(tmp_path: Path) -> None:
+    output_file = tmp_path / "test_output.txt"
+    output_file.write_text(NATIVE_LINE)
+    instance = _test_case_instance(output_file)
+
+    with mock.patch(TEST_CASE_LOGGER) as mock_logger:
+        await instance._log_remaining_content()
+
+    mock_logger.log.assert_called_once_with(PYTHON_TEST_LEVEL, FORMATTED_LINE)
+
+
+@pytest.mark.asyncio
+async def test_display_batch_logs_formats_native_log_lines(tmp_path: Path) -> None:
+    output_file = tmp_path / "test_output.txt"
+    output_file.write_text(f"{NATIVE_LINE}\n")
+    instance = _test_case_instance(output_file)
+
+    with mock.patch(TEST_CASE_LOGGER) as mock_logger:
+        await instance.display_batch_logs()
+
+    mock_logger.log.assert_called_once_with(PYTHON_TEST_LEVEL, FORMATTED_LINE)

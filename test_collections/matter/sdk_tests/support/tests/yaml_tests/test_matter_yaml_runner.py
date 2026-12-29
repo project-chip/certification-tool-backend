@@ -17,6 +17,8 @@
 # type: ignore
 # Ignore mypy type check for this file
 
+import asyncio
+import time
 from subprocess import CompletedProcess
 from unittest import mock
 
@@ -51,7 +53,7 @@ async def test_setup() -> None:
     ), mock.patch.object(target=chip_server, attribute="start") as mock_start:
         await runner.setup(server_type, False)
 
-    mock_start.assert_awaited_once_with(server_type, False)
+    mock_start.assert_awaited_once_with(server_type, False, None)
     assert runner._MatterYAMLRunner__test_harness_runner is not None
 
     # clean up:
@@ -71,7 +73,7 @@ async def test_setup_using_paa_certs() -> None:
     ), mock.patch.object(target=chip_server, attribute="start") as mock_start:
         await runner.setup(server_type, use_paa_certs=True)
 
-    mock_start.assert_awaited_once_with(server_type, True)
+    mock_start.assert_awaited_once_with(server_type, True, None)
     assert runner._MatterYAMLRunner__test_harness_runner is not None
 
     # clean up:
@@ -122,6 +124,58 @@ def test_set_pics_with_error() -> None:
     ), pytest.raises(PICSError):
         runner.set_pics(pics)
         assert runner._MatterYAMLRunner__pics_file_created is False
+
+
+@pytest.mark.asyncio
+async def test_send_websocket_command_does_not_block_event_loop() -> None:
+    """Regression test: logging a response's decoded log entries must not
+    block the event loop, even when the sink is momentarily slow (e.g. many
+    verbose trace lines backing up behind a loguru enqueue=True sink, as
+    happens when CHIP_TOOL_TRACE-style verbose logging produces hundreds of
+    lines for a single commissioning response).
+    """
+    runner: MatterYAMLRunner = MatterYAMLRunner()
+    runner._MatterYAMLRunner__test_harness_runner = WebSocketRunner(
+        WebSocketRunnerConfig()
+    )
+
+    heartbeat_ticks = 0
+
+    async def _heartbeat() -> None:
+        nonlocal heartbeat_ticks
+        for _ in range(10):
+            await asyncio.sleep(0.02)
+            heartbeat_ticks += 1
+
+    def _slow_log_entries(logs: list) -> None:
+        time.sleep(0.3)
+
+    with mock.patch(
+        target="test_collections.matter.sdk_tests.support.yaml_tests.matter_yaml_runner"
+        ".WebSocketRunner.is_connected",
+        new_callable=mock.PropertyMock,
+        return_value=True,
+    ), mock.patch(
+        target="test_collections.matter.sdk_tests.support.yaml_tests.matter_yaml_runner"
+        ".WebSocketRunner.execute",
+        return_value='{"logs": []}',
+    ), mock.patch(
+        target="test_collections.matter.sdk_tests.support.yaml_tests.matter_yaml_runner"
+        ".MatterLog.decode_logs",
+        return_value=[],
+    ), mock.patch.object(
+        target=runner,
+        attribute="_MatterYAMLRunner__log_entries",
+        side_effect=_slow_log_entries,
+    ):
+        await asyncio.gather(
+            runner.send_websocket_command("some command"), _heartbeat()
+        )
+
+    assert heartbeat_ticks > 0
+
+    # clean up:
+    runner._MatterYAMLRunner__test_harness_runner = None
 
 
 @pytest.mark.asyncio
@@ -344,6 +398,55 @@ async def test_run_test_with_nodeID_and_cluster_parameters() -> None:
     runner._MatterYAMLRunner__server_started = False
 
 
+PAIRING_COMMANDS = {
+    "on_network": lambda runner: runner.pairing_on_network(
+        setup_code="0123456", discriminator="1234"
+    ),
+    "thread": lambda runner: runner.pairing_thread(
+        hex_dataset="c0ffee", payload="MT:ABC123"
+    ),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pairing_command", PAIRING_COMMANDS)
+async def test_pairing_records_and_resets_the_chip_tool_error(
+    pairing_command: str,
+) -> None:
+    """Every pairing command keeps its own error, and never reports an older one."""
+    runner: MatterYAMLRunner = MatterYAMLRunner()
+    chip_server: ChipServer = ChipServer()
+    original_trace_setting_value = matter_settings.CHIP_TOOL_TRACE
+    matter_settings.CHIP_TOOL_TRACE = False
+    pair = PAIRING_COMMANDS[pairing_command]
+    outcomes = []
+
+    try:
+        # An error left by an earlier command must not leak into this one
+        runner.last_pairing_error = "error of an earlier command"
+        with mock.patch.object(
+            target=runner,
+            attribute="send_websocket_command",
+            side_effect=[
+                '{"results": [{"error": "FAILURE"}, {"error": "OTHER"}]}',
+                '{"results": []}',
+                "",
+            ],
+        ):
+            for _ in range(3):
+                outcomes.append((await pair(runner), runner.last_pairing_error))
+    finally:
+        matter_settings.CHIP_TOOL_TRACE = original_trace_setting_value
+        chip_server._ChipServer__node_id = None
+        runner.last_pairing_error = None
+
+    assert outcomes == [
+        (False, "FAILURE"),
+        (True, None),
+        (False, "No response from chip-tool"),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_pairing_on_network_command_params() -> None:
     original_trace_setting_value = matter_settings.CHIP_TOOL_TRACE
@@ -382,7 +485,6 @@ async def test_pairing_on_network_command_params() -> None:
     "pairing_fn_name, pairing_cmd",
     [
         ("pairing_ble_wifi", "ble-wifi"),
-        ("pairing_nfc_wifi", "nfc-wifi"),
     ],
 )
 async def test_pairing_wifi_command_params(
@@ -417,6 +519,39 @@ async def test_pairing_wifi_command_params(
         f"{hex(chip_server.node_id)} {ssid} {password} {setup_code} {discriminator}"
     )
     expected_command = f"pairing {pairing_cmd} {expected_params}"
+
+    assert result is True
+    mock_send_websocket_command.assert_awaited_once_with(expected_command)
+
+    # clean up:
+    matter_settings.CHIP_TOOL_TRACE = original_trace_setting_value
+    chip_server._ChipServer__node_id = None
+
+
+@pytest.mark.asyncio
+async def test_pairing_nfc_wifi_command_params() -> None:
+    original_trace_setting_value = matter_settings.CHIP_TOOL_TRACE
+    if original_trace_setting_value is True:
+        matter_settings.CHIP_TOOL_TRACE = False
+
+    # Attributes
+    runner: MatterYAMLRunner = MatterYAMLRunner()
+    chip_server: ChipServer = ChipServer()
+    ssid = "WifiIsGood"
+    password = "WifiIsGoodAndSecret"
+
+    with mock.patch.object(
+        target=runner,
+        attribute="send_websocket_command",
+        return_value='{"results": []}',
+    ) as mock_send_websocket_command:
+        result = await runner.pairing_nfc_wifi(
+            ssid=ssid,
+            password=password,
+        )
+
+    expected_params = f"{hex(chip_server.node_id)} {ssid} {password}"
+    expected_command = f"pairing nfc-wifi {expected_params}"
 
     assert result is True
     mock_send_websocket_command.assert_awaited_once_with(expected_command)
@@ -474,14 +609,13 @@ async def test_pairing_nfc_thread_command_params() -> None:
     runner: MatterYAMLRunner = MatterYAMLRunner()
     chip_server: ChipServer = ChipServer()
     hex_dataset = "c0ffee"
-    setup_code = "0123456"
-    discriminator = "1234"
+    setup_code = "12345678"
+    discriminator = "3840"
 
     with mock.patch.object(
         target=runner,
         attribute="send_websocket_command",
         return_value='{"results": []}',
-        # '{  "results": [{ "error": "FAILURE" }]
     ) as mock_send_websocket_command:
         result = await runner.pairing_nfc_thread(
             hex_dataset=hex_dataset,
@@ -533,7 +667,7 @@ async def test_pairing_thread_command_params_with_ba_params() -> None:
         f"{hex(chip_server.node_id)} hex:{hex_dataset} {payload} "
         f"--thread-ba-host {ba_host} --thread-ba-port {ba_port}"
     )
-    expected_command = f"pairing code-thread {expected_params}"
+    expected_command = f"pairing thread-meshcop {expected_params}"
 
     assert result is True
     mock_send_websocket_command.assert_awaited_once_with(expected_command)
@@ -567,7 +701,7 @@ async def test_pairing_thread_command_params_without_ba_params() -> None:
         )
 
     expected_params = f"{hex(chip_server.node_id)} hex:{hex_dataset} {payload}"
-    expected_command = f"pairing code-thread {expected_params}"
+    expected_command = f"pairing thread-meshcop {expected_params}"
 
     assert result is True
     mock_send_websocket_command.assert_awaited_once_with(expected_command)
@@ -607,7 +741,7 @@ async def test_pairing_thread_command_params_with_only_ba_host() -> None:
         f"{hex(chip_server.node_id)} hex:{hex_dataset} {payload} "
         f"--thread-ba-host {ba_host}"
     )
-    expected_command = f"pairing code-thread {expected_params}"
+    expected_command = f"pairing thread-meshcop {expected_params}"
 
     assert result is True
     mock_send_websocket_command.assert_awaited_once_with(expected_command)
@@ -647,7 +781,7 @@ async def test_pairing_thread_command_params_with_only_ba_port() -> None:
         f"{hex(chip_server.node_id)} hex:{hex_dataset} {payload} "
         f"--thread-ba-port {ba_port}"
     )
-    expected_command = f"pairing code-thread {expected_params}"
+    expected_command = f"pairing thread-meshcop {expected_params}"
 
     assert result is True
     mock_send_websocket_command.assert_awaited_once_with(expected_command)

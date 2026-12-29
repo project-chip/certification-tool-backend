@@ -21,7 +21,6 @@ from pathlib import Path
 from types import FrameType
 
 from loguru import logger
-from notifiers.logging import NotificationHandler
 
 from app.core.config import settings
 
@@ -103,24 +102,6 @@ def configure_logging() -> None:
         format=settings.LOGGING_FORMAT,
     )
 
-    __configure_notifier_handler()
-
-
-def __configure_notifier_handler() -> None:
-    if settings.NOTIFIER_ENABLE_NOTIFICATIONS is False:
-        logger.info("Exception notifier not enabled")
-        return
-
-    defaults = {
-        "username": settings.NOTIFIER_USERNAME,
-        "password": settings.NOTIFIER_PASSWORD,
-        "to": settings.NOTIFIER_TO,
-        "subject": settings.NOTIFIER_SUBJECT,
-    }
-
-    handler = NotificationHandler("gmail", defaults=defaults)
-    logger.add(handler, level=logging.ERROR)
-
 
 def __configure_logging(
     filepath: Path, level: str, rotation: str, retention: str, format: str
@@ -135,8 +116,7 @@ def __configure_logging(
     colorize = sys.stdout.isatty()
     logger.add(
         sys.stdout,
-        enqueue=True,
-        backtrace=True,
+        enqueue=settings.LOGGING_ENQUEUE,
         level=level.upper(),
         format=format,
         colorize=colorize,
@@ -147,8 +127,7 @@ def __configure_logging(
         str(filepath),
         rotation=rotation,
         retention=retention,
-        enqueue=True,
-        backtrace=True,
+        enqueue=settings.LOGGING_ENQUEUE,
         level=level.upper(),
         format=format,
     )

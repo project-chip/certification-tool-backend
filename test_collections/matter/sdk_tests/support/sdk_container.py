@@ -16,17 +16,17 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional, Union
+from typing import Any, Dict, Optional, Union
 
 import loguru
 from docker.models.containers import Container
 
 from app.container_manager import container_manager
+from app.container_manager.container_manager import resolve_container_logs_enabled
 from app.container_manager.docker_shell_commands import (
     SHELL_CMD_LOG_PREFIX,
     docker_exec_command,
 )
-from app.core.config import settings
 from app.schemas.pics import PICS, PICSError
 from app.singleton import Singleton
 from app.test_engine.logger import test_engine_logger as logger
@@ -34,6 +34,7 @@ from test_collections.matter.config import matter_settings
 
 from .exec_run_in_container import ExecResultExtended, exec_run_in_container
 from .pics import set_pics_command
+from .wifi_container import WIFI_FIXTURE_ROOT
 
 # Trace mount
 LOCAL_LOGS_PATH = Path("/var/tmp")
@@ -46,6 +47,14 @@ DOCKER_PAA_CERTS_PATH = "/paa-root-certs"
 # Credentials Development mount
 LOCAL_CREDENTIALS_DEVELOPMENT_PATH = Path("/var/credentials/development")
 DOCKER_CREDENTIALS_DEVELOPMENT_PATH = "/credentials/development"
+
+# Helper app binaries mount (e.g. chip-ota-provider-app), matches the path used when
+# running the tests from the SDK docker image directly.
+DOCKER_APPS_PATH = "/launch_dir/apps"
+
+# wpa_supplicant mount (required for CNET tests to manage Wi-Fi networks)
+LOCAL_WPA_SUPPLICANT_PATH = Path("/var/run/wpa_supplicant")
+DOCKER_WPA_SUPPLICANT_PATH = "/var/run/wpa_supplicant"
 
 # Python Testing Folder
 LOCAL_TEST_COLLECTIONS_PATH = (
@@ -84,7 +93,7 @@ class SDKContainer(metaclass=Singleton):
 
     container_name = matter_settings.SDK_CONTAINER_NAME
     image_tag = f"{matter_settings.SDK_DOCKER_IMAGE}:{matter_settings.SDK_DOCKER_TAG}"
-    run_parameters = {
+    run_parameters: Dict[str, Any] = {
         "privileged": True,
         "detach": True,
         "network": "host",
@@ -93,6 +102,15 @@ class SDKContainer(metaclass=Singleton):
         "volumes": {
             "/var/run/dbus/system_bus_socket": {
                 "bind": "/var/run/dbus/system_bus_socket",
+                "mode": "rw",
+            },
+            # Shared with the Wi-Fi fixture container. Mounted unconditionally
+            # because this container is a singleton started before the configuration
+            # is read, and docker creates the directory if no fixture has ever run.
+            # A test therefore has to reach a control socket to know it has a
+            # fixture, rather than trusting what it finds here.
+            WIFI_FIXTURE_ROOT: {
+                "bind": WIFI_FIXTURE_ROOT,
                 "mode": "rw",
             },
             LOCAL_LOGS_PATH: {
@@ -136,14 +154,18 @@ class SDKContainer(metaclass=Singleton):
     def pics_file_created(self) -> bool:
         return self.__pics_file_created
 
-    def __destroy_existing_container(self) -> None:
+    def __destroy_existing_container(
+        self, enable_container_logs: Optional[bool] = None
+    ) -> None:
         """This will kill and remove any existing container using the same name."""
         existing_container = container_manager.get_container(self.container_name)
         if existing_container is not None:
             logger.info(
                 f'Existing container named "{self.container_name}" found. Destroying.'
             )
-            container_manager.destroy(existing_container)
+            container_manager.destroy(
+                existing_container, enable_container_logs=enable_container_logs
+            )
 
     def is_running(self) -> bool:
         if self.__container is None:
@@ -151,8 +173,35 @@ class SDKContainer(metaclass=Singleton):
         else:
             return container_manager.is_running(self.__container)
 
-    async def start(self) -> None:
+    @staticmethod
+    def __optional_volumes(apps_dir: Optional[str] = None) -> Dict[Any, Any]:
+        # Only mount paths that exist on the host, so hosts without them
+        # (no Wi-Fi hardware, Docker Desktop for Mac, rootless Docker) can
+        # still start the SDK container.
+        volumes: Dict[Any, Any] = {}
+
+        if LOCAL_WPA_SUPPLICANT_PATH.is_dir():
+            volumes[LOCAL_WPA_SUPPLICANT_PATH] = {
+                "bind": DOCKER_WPA_SUPPLICANT_PATH,
+                "mode": "rw",
+            }
+
+        # The path is resolved by the Docker host, so it can't be verified here.
+        if apps_dir:
+            volumes[apps_dir] = {"bind": DOCKER_APPS_PATH, "mode": "ro"}
+
+        return volumes
+
+    async def start(
+        self,
+        enable_container_logs: Optional[bool] = None,
+        apps_dir: Optional[str] = None,
+    ) -> None:
         """Creates the SDK container.
+
+        Args:
+            enable_container_logs: Per-project container logging override.
+            apps_dir: Host folder mounted read-only at DOCKER_APPS_PATH.
 
         Returns only when the container is created.
         """
@@ -164,22 +213,34 @@ class SDKContainer(metaclass=Singleton):
             return
 
         # Ensure there's no existing container running using the same name.
-        self.__destroy_existing_container()
+        self.__destroy_existing_container(enable_container_logs)
+
+        run_parameters = {
+            **self.run_parameters,
+            "volumes": {
+                **self.run_parameters["volumes"],
+                **self.__optional_volumes(apps_dir),
+            },
+        }
 
         # Async return when the container is running
         self.__container = await container_manager.create_container(
-            self.image_tag, self.run_parameters
+            self.image_tag,
+            run_parameters,
+            enable_container_logs=enable_container_logs,
         )
 
         self.logger.info(
             f"{self.container_name} container started"
-            f" with configuration: {self.run_parameters}"
+            f" with configuration: {run_parameters}"
         )
 
-    def destroy(self) -> None:
+    def destroy(self, enable_container_logs: Optional[bool] = None) -> None:
         """Destroy the container."""
         if self.__container is not None:
-            container_manager.destroy(self.__container)
+            container_manager.destroy(
+                self.__container, enable_container_logs=enable_container_logs
+            )
         self.__container = None
 
     def send_command(
@@ -189,6 +250,7 @@ class SDKContainer(metaclass=Singleton):
         is_stream: bool = False,
         is_socket: bool = False,
         is_detach: bool = False,
+        enable_container_logs: Optional[bool] = None,
     ) -> ExecResultExtended:
         if self.__container is None:
             raise SDKContainerNotRunning()
@@ -203,7 +265,7 @@ class SDKContainer(metaclass=Singleton):
         self.logger.info("Sending command to SDK container: " + full_cmd_str)
 
         # Log equivalent shell command
-        if settings.ENABLE_CONTAINER_LOGS:
+        if resolve_container_logs_enabled(enable_container_logs):
             shell_cmd = docker_exec_command(
                 self.container_name,
                 full_cmd_str,
@@ -268,19 +330,25 @@ class SDKContainer(metaclass=Singleton):
         container_file_path: Path,
         destination_path: Path,
         destination_file_name: str,
+        enable_container_logs: Optional[bool] = None,
     ) -> None:
         container_manager.copy_file_from_container(
             container=self.__container,
             container_file_path=container_file_path,
             destination_path=destination_path,
             destination_file_name=destination_file_name,
+            enable_container_logs=enable_container_logs,
         )
 
     def copy_file_to_container(
-        self, host_file_path: Path, destination_container_path: Path
+        self,
+        host_file_path: Path,
+        destination_container_path: Path,
+        enable_container_logs: Optional[bool] = None,
     ) -> None:
         container_manager.copy_file_to_container(
             container=self.__container,
             host_file_path=host_file_path,
             destination_container_path=destination_container_path,
+            enable_container_logs=enable_container_logs,
         )

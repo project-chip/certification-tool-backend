@@ -14,10 +14,10 @@
 # limitations under the License.
 #
 from datetime import datetime
-from typing import List, Optional, Sequence
+from typing import Any, Iterator, List, Optional, Sequence, Tuple
 
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import func, or_, select
+from sqlalchemy import ColumnExpressionArgument, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.crud import operator as crud_operator
@@ -25,6 +25,8 @@ from app.crud import project as crud_project
 from app.crud import test_run_config as crud_test_run_config
 from app.crud.base import CRUDBaseCreate, CRUDBaseDelete, CRUDBaseRead, CRUDBaseUpdate
 from app.models import Project, TestCaseExecution, TestRunExecution, TestSuiteExecution
+from app.models.operator import Operator as OperatorModel
+from app.models.test_run_log_entry import TestRunLogEntry
 from app.schemas import (
     TestRunConfigCreate,
     TestRunExecutionToExport,
@@ -85,7 +87,9 @@ class CRUDTestRunExecution(
                 )
             )
 
-        column = self.model.id if order_by is None else getattr(self.model, order_by)
+        column = getattr(self.model, order_by, None) if order_by else None
+        if column is None or not hasattr(column, "desc"):
+            column = self.model.id
         if sort_order == "desc":
             query = query.order_by(column.desc())
         else:
@@ -122,57 +126,71 @@ class CRUDTestRunExecution(
             limit=limit,
         )
         # load stats for each test run
-        return list(map(lambda tre: self.__load_stats(db, tre), results))
+        return self.__load_stats_batch(db, results)
 
-    def __load_stats(
-        self, db: Session, test_run_execution: TestRunExecution
-    ) -> TestRunExecutionWithStats:
-        stats = TestRunExecutionStats()
+    def __load_stats_batch(
+        self, db: Session, test_run_executions: Sequence[TestRunExecution]
+    ) -> List[TestRunExecutionWithStats]:
+        ids = [tre.id for tre in test_run_executions]
 
-        # get total test case count
-        count = (
-            db.scalar(
-                select(func.count())
+        stats_by_run_id: dict[int, TestRunExecutionStats] = {
+            id_: TestRunExecutionStats() for id_ in ids
+        }
+
+        if ids:
+            # Collect state statistics for every run in a single grouped query,
+            # instead of two queries (a count + a grouped count) per run.
+            state_counts = db.execute(
+                select(
+                    TestSuiteExecution.test_run_execution_id,
+                    TestCaseExecution.state,
+                    func.count(),
+                )
                 .select_from(TestCaseExecution)
                 .join(TestSuiteExecution)
-                .join(TestRunExecution)
-                .filter(TestRunExecution.id == test_run_execution.id)
+                .filter(TestSuiteExecution.test_run_execution_id.in_(ids))
+                .group_by(
+                    TestSuiteExecution.test_run_execution_id, TestCaseExecution.state
+                )
+            ).all()
+            # The state counts are returned as a list of tuples
+            # (run_id, Enum, Count). Example:
+            # [(1, TestStateEnum.ERROR, 11), (1, TestStateEnum.PENDING, 1)]
+            for run_id, state, count in state_counts:
+                stats = stats_by_run_id[run_id]
+                stats.states[state.value] = count
+                stats.test_case_count += count
+
+        # Batch-load operators for every run in a single query, instead of
+        # relying on the per-instance lazy-loaded `operator` relationship.
+        operator_ids = {
+            tre.operator_id
+            for tre in test_run_executions
+            if tre.operator_id is not None
+        }
+        operators_by_id: dict[int, OperatorModel] = {}
+        if operator_ids:
+            operators_by_id = {
+                operator.id: operator
+                for operator in db.scalars(
+                    select(OperatorModel).filter(OperatorModel.id.in_(operator_ids))
+                ).all()
+            }
+
+        results_with_stats = []
+        for test_run_execution in test_run_executions:
+            result = TestRunExecutionWithStats(
+                **dict(
+                    test_run_execution.__dict__,
+                    test_case_stats=stats_by_run_id[test_run_execution.id],
+                )
             )
-            or 0
-        )
+            operator = operators_by_id.get(test_run_execution.operator_id)
+            if operator is not None:
+                result.operator = Operator.from_orm(operator)
+            results_with_stats.append(result)
 
-        stats.test_case_count = count
-
-        # Collect state statistics
-        state_counts = db.execute(
-            select(func.count(TestCaseExecution.state), TestCaseExecution.state)
-            .join(TestSuiteExecution)
-            .join(TestRunExecution)
-            .filter(TestRunExecution.id == test_run_execution.id)
-            .group_by(TestCaseExecution.state)
-        ).all()
-        # The state counts are returned as a list of tuples (Count, Enum):
-        # Example: [(11, TestStateEnum.ERROR), (1, TestStateEnum.PENDING)]
-        # Below we extract these stats, and use subscript notation to access
-        # the tuple elements
-        for state_count in state_counts:
-            count = state_count[0]
-            state = state_count[1].value
-            stats.states[state] = count
-
-        result = TestRunExecutionWithStats(
-            **dict(test_run_execution.__dict__, test_case_stats=stats)
-        )
-
-        # Operator is lazy loaded, so it might not be included in __dict__.
-        # TODO #296: This could be solved by using from_orm, but it doesn't
-        # support adding the `test_case_stats` see :
-        # https://github.com/samuelcolvin/pydantic/pull/3375
-        #
-        if test_run_execution.operator is not None:
-            result.operator = Operator.from_orm(test_run_execution.operator)
-
-        return result
+        return results_with_stats
 
     def __sort_selected_tests(
         self, selected_tests: List[TestSuiteExecution]
@@ -201,9 +219,21 @@ class CRUDTestRunExecution(
     ) -> TestRunExecution:
         # TODO(#123): Remove "auto first project" when UI supports project management.
         # This will ensure that a test_run_execution is always associated with a project
+        project: Optional[Project]
         if obj_in.project_id is None:
             project = self.find_or_create_first_project(db)
             obj_in.project_id = project.id
+        else:
+            project = crud_project.get(db=db, id=obj_in.project_id)
+
+        # Snapshot the project's PICS at creation time, unless a temporary
+        # per-execution override was already provided (e.g. by the CLI).
+        # Without this, TestRunExecution.effective_pics would fall back to
+        # the *live* project.pics at every future read (including PICS
+        # export), so editing the project's PICS after a run would silently
+        # rewrite what that historical run appears to have used.
+        if obj_in.execution_pics is None and project is not None:
+            obj_in.execution_pics = jsonable_encoder(project.pics)
 
         test_run_execution = super().create(db=db, obj_in=obj_in)
 
@@ -267,6 +297,56 @@ class CRUDTestRunExecution(
         db.commit()
         db.refresh(db_obj)
         return db_obj
+
+    def iter_log_entries(
+        self,
+        db: Session,
+        run_id: int,
+        batch_size: int = 1000,
+        criteria: Sequence[ColumnExpressionArgument[bool]] = (),
+        order_by: Sequence[ColumnExpressionArgument[Any]] = (),
+    ) -> Iterator[TestRunLogEntry]:
+        """Yield a run's log entries in order without materializing them all.
+
+        Reading `run.log` loads every entry of the run into the session at
+        once, which for a long run is hundreds of thousands of mapped
+        instances. The `yield_per` execution option instead sets psycopg2's
+        `stream_results`, so the rows come back through a server-side cursor in
+        batches rather than the whole result set being buffered client side.
+
+        `criteria` adds extra WHERE clauses. `order_by` columns are applied
+        before `seq`, which is always the last sort key.
+
+        The caller must not issue other queries on `db` while iterating, since
+        the open cursor holds the connection.
+        """
+        statement = (
+            select(TestRunLogEntry)
+            .where(TestRunLogEntry.test_run_execution_id == run_id, *criteria)
+            .order_by(*order_by, TestRunLogEntry.seq)
+            .execution_options(yield_per=batch_size)
+        )
+        yield from db.execute(statement).scalars()
+
+    def log_entry_groups(
+        self, db: Session, run_id: int
+    ) -> List[Tuple[Optional[int], Optional[int]]]:
+        """Return the distinct (suite index, case index) pairs in a run's log.
+
+        Pairs are ordered by suite index, then case index, with NULLs first.
+        """
+        suite_index = TestRunLogEntry.test_suite_execution_index
+        case_index = TestRunLogEntry.test_case_execution_index
+        statement = (
+            select(suite_index, case_index)
+            .where(TestRunLogEntry.test_run_execution_id == run_id)
+            .group_by(suite_index, case_index)
+            .order_by(suite_index.nulls_first(), case_index.nulls_first())
+        )
+        return [
+            (row.test_suite_execution_index, row.test_case_execution_index)
+            for row in db.execute(statement)
+        ]
 
     def import_execution(
         self,

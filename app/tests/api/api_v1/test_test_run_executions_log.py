@@ -15,13 +15,16 @@
 #
 import json
 from http import HTTPStatus
+from io import BytesIO
 from json import JSONDecodeError
+from zipfile import ZipFile
 
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.schemas.test_run_log_entry import TestRunLogEntry
 from app.tests.utils.test_runner import load_and_run_tool_unit_tests
 from test_collections.tool_unit_tests.test_suite_expected import TestSuiteExpected
 from test_collections.tool_unit_tests.test_suite_expected.tctr_expected_pass import (
@@ -181,5 +184,37 @@ async def test_test_run_execution_json_log(
     # check response is JSON
     response_first_line = response_log_lines[0]
     parsed_line = json.loads(response_first_line)
-    original_first_line = run_db.log[0]
-    assert parsed_line == original_first_line
+    original_first_line = TestRunLogEntry.from_orm(run_db.log[0])
+    assert parsed_line == json.loads(original_first_line.json())
+
+
+@pytest.mark.asyncio
+async def test_test_run_execution_grouped_log_download(
+    async_client: AsyncClient, db: Session
+) -> None:
+    """The grouped-log zip is streamed end-to-end and arrives as a valid
+    archive."""
+    _, run, _, _ = await load_and_run_tool_unit_tests(
+        db, TestSuiteExpected, TCTRExpectedPass
+    )
+
+    run_db = run.test_run_execution
+    id = run_db.id
+    url = f"{settings.API_V1_STR}/test_run_executions/{id}/grouped-log"
+    response = await async_client.get(url)
+
+    assert response.status_code == HTTPStatus.OK
+
+    content_type_header = response.headers.get("content-type")
+    assert content_type_header == "application/zip"
+
+    content_disposition_header = response.headers.get("content-disposition")
+    assert content_disposition_header is not None
+    expected_filename = f"{id}-{run_db.title}.zip"
+    assert content_disposition_header == f'attachment; filename="{expected_filename}"'
+
+    with ZipFile(BytesIO(response.content)) as zf:
+        names = zf.namelist()
+        assert zf.testzip() is None
+        assert "summary.txt" in names
+        assert "test_suites_setup_and_cleanup.log" in names

@@ -13,17 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-import secrets
 from typing import Any, Dict, List, Optional, Union
 
-from pydantic import AnyHttpUrl, BaseSettings, EmailStr, PostgresDsn, validator
+from pydantic import AnyHttpUrl, BaseSettings, PostgresDsn, validator
 
 
 class Settings(BaseSettings):
     API_V1_STR: str = "/api/v1"
-    SECRET_KEY: str = secrets.token_urlsafe(32)
-    # 60 minutes * 24 hours * 8 days = 8 days
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 8
     SERVER_NAME: str
     SERVER_HOST: AnyHttpUrl
     # BACKEND_CORS_ORIGINS is a JSON-formatted list of origins
@@ -59,40 +55,18 @@ class Settings(BaseSettings):
             path=f"/{values.get('POSTGRES_DB') or ''}",
         )
 
-    SMTP_TLS: bool = True
-    SMTP_PORT: Optional[int] = None
-    SMTP_HOST: Optional[str] = None
-    SMTP_USER: Optional[str] = None
-    SMTP_PASSWORD: Optional[str] = None
-    EMAILS_FROM_EMAIL: Optional[EmailStr] = None
-    EMAILS_FROM_NAME: Optional[str] = None
-
-    @validator("EMAILS_FROM_NAME")
-    def get_project_name(cls, v: Optional[str], values: Dict[str, Any]) -> str:
-        if not v:
-            return values["PROJECT_NAME"]
-        return v
-
-    EMAIL_RESET_TOKEN_EXPIRE_HOURS: int = 48
-    EMAIL_TEMPLATES_DIR: str = "/app/app/email-templates/build"
-    EMAILS_ENABLED: bool = False
-
-    @validator("EMAILS_ENABLED", pre=True)
-    def get_emails_enabled(cls, v: bool, values: Dict[str, Any]) -> bool:
-        return bool(
-            values.get("SMTP_HOST")
-            and values.get("SMTP_PORT")
-            and values.get("EMAILS_FROM_EMAIL")
-        )
-
-    EMAIL_TEST_USER: EmailStr = "test@example.com"  # type: ignore
-
     # Logging
     LOGGING_PATH: str = "./logs"
     LOGGING_FILENAME: str = "{time:YYYY-MM-DD}.log"
     LOGGING_LEVEL: str = "info"
     LOGGING_ROTATION: str = "20 days"
     LOGGING_RETENTION: str = "1 months"
+    # Whether the stdout and file log sinks hand records to a worker thread
+    # (loguru enqueue=True) instead of writing in the calling thread. False (the
+    # default) avoids pickling every record, which costs ~100us per sink per
+    # line and dominated replaying large test outputs (issue #1119). Set
+    # LOGGING_ENQUEUE=True to keep a slow pipe or disk from blocking the caller.
+    LOGGING_ENQUEUE: bool = False
     LOGGING_FORMAT: str = (
         "<level>{level: <8}</level> | "
         "<green>{time:YYYY-MM-DD HH:mm:ss.SSS}</green> | "
@@ -100,18 +74,18 @@ class Settings(BaseSettings):
         "<level>{message}</level>"
     )
 
-    # Email Crash Notifier
-    NOTIFIER_ENABLE_NOTIFICATIONS: bool = False
-    NOTIFIER_USERNAME: str = "xiole.chip.test@gmail.com"
-    NOTIFIER_PASSWORD: str = "yntwdxwyofvehafg"  # spell-checker:disable-line
-    NOTIFIER_TO: str = "xiole.chip.test@gmail.com"
-    NOTIFIER_SUBJECT: str = "CHIP Tool Crash Log"
-
     # Python Test Logging
-    ENABLE_REALTIME_PYTHON_TEST_LOGS: bool = False
+    # Real-time (per step) logging is the default: it spreads log output across
+    # the test's execution, instead of replaying the whole SDK output file at the
+    # end of the test case. Projects can still override this via
+    # th_config.enable_realtime_python_test_logs.
+    ENABLE_REALTIME_PYTHON_TEST_LOGS: bool = True
 
     # Container Logging
     ENABLE_CONTAINER_LOGS: bool = False
+
+    # Host folder with helper app binaries mounted read-only into the SDK container
+    SDK_CONTAINER_APPS_DIR: Optional[str] = None
 
     class Config:
         case_sensitive = True

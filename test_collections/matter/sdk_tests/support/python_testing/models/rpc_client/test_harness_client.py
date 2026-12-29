@@ -19,18 +19,27 @@
 import argparse
 import importlib
 import json
+import os
 import sys
 from contextlib import redirect_stdout
 from multiprocessing.managers import BaseManager
+from typing import TextIO
 
+import matter.logging
 from matter.testing.CommissioningPreTest import CommissionDeviceTest
 from matter.testing.matter_testing import MatterTestConfig
 from matter.testing.runner import (
     TestStep,
+    convert_args_to_matter_config,
     get_test_info,
-    parse_matter_test_args,
+    matter_test_args_parser,
     run_tests,
 )
+
+try:
+    from matter.testing.matter_testing import device_requirement
+except ImportError:  # SDKs before project-chip/connectedhomeip#73214 have no markers
+    device_requirement = None
 
 # TH-specific argument keys
 TH_ARG_GET_TEST_INFO = "get-test-info"
@@ -84,14 +93,15 @@ TH_ARGUMENT_PARSER.add_argument(
 
 def parse_th_arguments(args: list[str]) -> tuple[list[str], dict]:
     """
-    Parse TH-specific arguments using argparse before passing remaining args to parse_matter_test_args.
+    Parse TH-specific arguments using argparse before passing remaining args to
+    matter_test_args_parser()/convert_args_to_matter_config().
 
     Returns:
         tuple: (remaining_args, th_specific_args)
-            - remaining_args: Arguments to pass to parse_matter_test_args
+            - remaining_args: Arguments to pass to matter_test_args_parser()/convert_args_to_matter_config()
             - th_specific_args: Dictionary containing TH-specific argument values
     """
-    # Parse known args, leaving the rest for parse_matter_test_args
+    # Parse known args, leaving the rest for matter_test_args_parser()
     th_args, remaining_args = TH_ARGUMENT_PARSER.parse_known_args(args)
 
     # Convert to dictionary format matching the original interface
@@ -128,10 +138,10 @@ class TestRunnerHooks:
         print("=====> hooks.step_success")
 
     def step_failure(self, logger, logs, duration: int, request: TestStep, received):
-        print("=====> hooks.start")
+        print("=====> hooks.step_failure")
 
     def step_unknown(self):
-        print("=====> hooks.step_failure")
+        print("=====> hooks.step_unknown")
 
     async def step_manual(self):
         print("=====> hooks.step_manual")
@@ -143,9 +153,7 @@ def main() -> None:
     sys.path.append("/root/python_testing/scripts")
     sys.path.append("/root/python_testing/scripts/sdk")
 
-    test_args1 = sys.argv[1:]
-
-    test_args = configure_iterations(test_args1)
+    test_args = sys.argv[1:]
 
     # Parse TH-specific arguments using argparse
     remaining_args, th_args = parse_th_arguments(test_args)
@@ -153,11 +161,13 @@ def main() -> None:
     print("Remaining args:", remaining_args)
     print("TH-specific args:", th_args)
 
-    # Temporarily override sys.argv to prevent parse_matter_test_args from using it
+    # Temporarily override sys.argv to prevent matter_test_args_parser() from using it
     original_argv = sys.argv
     try:
         sys.argv = [sys.argv[0]] + remaining_args
-        config = parse_matter_test_args(remaining_args)
+        config = convert_args_to_matter_config(
+            matter_test_args_parser().parse_args(remaining_args)
+        )
     finally:
         sys.argv = original_argv
 
@@ -198,6 +208,7 @@ def main() -> None:
         # default (which varies by environment, e.g. ASCII in a minimal
         # container) is not a safe assumption to share with them implicitly.
         with open(EXECUTION_LOG_OUTPUT, "w", buffering=1, encoding="utf-8") as f:
+            write_native_logs_to(f)
             with redirect_stdout(f):
                 # Check if 'commission' was passed
                 if th_args[TH_COMMISSION_ARGUMENT]:
@@ -213,27 +224,80 @@ def main() -> None:
                     )
 
 
+def write_native_logs_to(output: TextIO) -> None:
+    """Writes the SDK's native log lines directly to `output`, instead of
+    through Python logging.
+
+    The native lines share the file description of `output`, so they are
+    interleaved in write order with the Python log lines written to it.
+    """
+    # Send output already printed to stdout to its current destination first
+    sys.__stdout__.flush()
+    output.flush()
+    os.dup2(output.fileno(), sys.__stdout__.fileno())
+    matter.logging.RedirectToPythonLogging = lambda: None
+    # Leave out native detail logs, as the Python logging redirect did
+    matter.logging.SetLogFilter(matter.logging.LOG_CATEGORY_PROGRESS)
+
+
+def _device_requirement_name(test_class) -> str | None:
+    """Name of the SDK device-requirement marker the test class inherits, if any.
+
+    None when the SDK predates the markers or the class declares no marker (e.g.
+    BasicCompositionTests-based tests). The parser then falls back to the first
+    step's is_commissioning flag. Raises ValueError, from the SDK's
+    device_requirement(), when the class declares conflicting markers.
+    """
+    if device_requirement is None:
+        return None
+    marker = device_requirement(test_class)
+    return marker.__name__ if marker is not None else None
+
+
 def get_test_info_support(script_path: str, class_name: str, config: MatterTestConfig):
     module = importlib.import_module(script_path.replace("/", "."))
     TestClassReference = getattr(module, class_name)
     test_info = get_test_info(TestClassReference, config)
-    return json.loads(json.dumps(test_info, default=lambda o: o.__dict__))
-
-
-def configure_iterations(args) -> []:
-    result = args
+    info = json.loads(json.dumps(test_info, default=lambda o: o.__dict__))
     try:
-        position = sys.argv.index("--iterations")
-        iterations_value = sys.argv[position + 1]
-        result = args + ["--int-arg", f"iterations:{iterations_value}"]
-    except ValueError:
-        pass
-    return result
+        requirement = _device_requirement_name(TestClassReference)
+        requirement_error = None
+    except ValueError as e:
+        # The TH discards this client's output, so the parser logs the error
+        requirement = None
+        requirement_error = str(e)
+    for test in info:
+        test["device_requirement"] = requirement
+        if requirement_error is not None:
+            test["device_requirement_error"] = requirement_error
+    return info
 
-    try:
-        subprocess.check_call("kill $(pidof  chip-all-clusters-app)", shell=True)
-    except subprocess.CalledProcessError as e:
-        print(f"Error while trying to remove rogue simulators: {e}")
+
+class PicklableExceptionHooks:
+    """Wraps the TestRunnerHooks manager proxy so only builtin types cross the
+    process boundary.
+
+    The hooks server runs in the backend (no `mobly` installed), so it cannot
+    unpickle the `mobly.signals.TestFailure` the SDK passes to `test_stop` on a
+    failing test. That raised `RemoteError: No module named 'mobly'` and dropped
+    the failure reason. Sending the exception as a string avoids that.
+    """
+
+    def __init__(self, hooks) -> None:
+        self._hooks = hooks
+
+    def test_stop(self, exception, duration: int):
+        message = None
+        if exception is not None:
+            # mobly signals (TestFailure, ...) print extra, usually empty, fields
+            # in str(); prefer their `details` when present.
+            details = getattr(exception, "details", None)
+            text = str(details) if details else str(exception)
+            message = f"{type(exception).__name__}: {text}"
+        return self._hooks.test_stop(exception=message, duration=duration)
+
+    def __getattr__(self, name: str):
+        return getattr(self._hooks, name)
 
 
 def run_test(script_path: str, class_name: str, config: MatterTestConfig) -> None:
@@ -250,9 +314,9 @@ def run_test(script_path: str, class_name: str, config: MatterTestConfig) -> Non
         BaseManager.register(TestRunnerHooks.__name__)
         manager = BaseManager(address=("0.0.0.0", 50000), authkey=b"abc")
         manager.connect()
-        test_runner_hooks = (
-            manager.TestRunnerHooks()
-        )  # shared object proxy # type: ignore
+        test_runner_hooks = PicklableExceptionHooks(
+            manager.TestRunnerHooks()  # shared object proxy # type: ignore
+        )
 
     try:
         # For a script_path like 'custom/TC_XYZ' the module is 'custom.TC_XYZ'

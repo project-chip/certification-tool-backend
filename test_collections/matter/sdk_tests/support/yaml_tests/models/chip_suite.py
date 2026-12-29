@@ -13,9 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from typing import Optional
+import asyncio
+from contextlib import asynccontextmanager
+from typing import AsyncIterator, Optional
 
 from app.constants.shared_constants import DutPairingModeEnum
+from app.core.config import settings
 from app.models import TestSuiteExecution
 from app.test_engine.logger import test_engine_logger as logger
 from app.test_engine.models import TestSuite
@@ -32,11 +35,14 @@ from test_collections.matter.test_environment_config import (
 
 from ...chip.chip_server import ChipServerType
 from ...sdk_container import SDKContainer
-from ...utils import prompt_for_commissioning_mode
+from ...utils import dut_commissioning_hint, prompt_for_commissioning_mode
 from ...yaml_tests.matter_yaml_runner import MatterYAMLRunner
 from ...yaml_tests.models.chip_test import PromptOption
 
 CHIP_APP_PAIRING_CODE = "CHIP:SVR: Manual pairing code:"
+# chip-tool can wait about 2 minutes for the DUT to be discovered, without
+# output. Log a sign of life this often meanwhile.
+PAIRING_PROGRESS_INTERVAL_S = 15
 
 
 class SuiteSetupError(Exception):
@@ -53,6 +59,8 @@ class ChipSuite(TestSuite, UserPromptSupport):
     border_router: Optional[ThreadBorderRouter] = None
     server_type: ChipServerType = ChipServerType.CHIP_TOOL
     __dut_commissioned_successfully: bool = False
+    # Describes the DUT values being looked for, shown in the commissioning prompts
+    __dut_hint: Optional[str] = None
 
     def __init__(self, test_suite_execution: TestSuiteExecution):
         super().__init__(test_suite_execution)
@@ -67,16 +75,40 @@ class ChipSuite(TestSuite, UserPromptSupport):
 
         return self.__config_matter  # type: ignore
 
+    def _container_logs_enabled(self) -> bool:
+        """Whether container-operation logging is enabled.
+
+        The project's th_config.enable_container_logs, when explicitly set,
+        overrides the instance-wide ENABLE_CONTAINER_LOGS env var.
+        """
+        try:
+            th_config = self.config_matter.th_config
+        except Exception:
+            th_config = None
+        override = th_config.enable_container_logs if th_config else None
+        if override is not None:
+            return bool(override)
+        return settings.ENABLE_CONTAINER_LOGS
+
     async def setup(self) -> None:
         logger.info("Setting up SDK container")
-        await self.sdk_container.start()
+        await self.sdk_container.start(
+            enable_container_logs=self._container_logs_enabled()
+        )
 
         # pcscd is required for NFC reader access regardless of pairing mode
-        self.sdk_container.send_command("--disable-polkit", prefix="pcscd")
+        await asyncio.to_thread(
+            self.sdk_container.send_command,
+            "--disable-polkit",
+            prefix="pcscd",
+            enable_container_logs=self._container_logs_enabled(),
+        )
 
         logger.info("Setting up test runner")
         await self.runner.setup(
-            self.server_type, self.config_matter.dut_config.chip_use_paa_certs
+            self.server_type,
+            self.config_matter.dut_config.chip_use_paa_certs,
+            enable_container_logs=self._container_logs_enabled(),
         )
 
         if len(self.pics.clusters) > 0:
@@ -89,8 +121,9 @@ class ChipSuite(TestSuite, UserPromptSupport):
         self.__dut_commissioned_successfully = False
         if self.server_type == ChipServerType.CHIP_TOOL:
             logger.info("Commission DUT")
+            self.__dut_hint = dut_commissioning_hint(self.config)
             user_response = await prompt_for_commissioning_mode(
-                self, logger, None, self.cancel
+                self, logger, None, self.cancel, dut_hint=self.__dut_hint
             )
             if user_response == PromptOption.FAIL:
                 raise DUTCommissioningError(
@@ -110,10 +143,33 @@ class ChipSuite(TestSuite, UserPromptSupport):
         """
         while not self.__dut_commissioned_successfully:
             try:
-                await self.__pair_with_dut()
+                async with self.__pairing_progress():
+                    await self.__pair_with_dut()
                 self.__dut_commissioned_successfully = True
             except DUTCommissioningError as e:
                 await self.__prompt_for_commissioning_retry(e)
+
+    @asynccontextmanager
+    async def __pairing_progress(self) -> AsyncIterator[None]:
+        """Log what is being paired, and keep logging while chip-tool is silent."""
+        logger.info(
+            "Pairing with DUT"
+            + (f" ({self.__dut_hint})" if self.__dut_hint else "")
+            + ". This can take a couple of minutes if the DUT is not found."
+        )
+
+        async def log_progress() -> None:
+            elapsed_s = 0
+            while True:
+                await asyncio.sleep(PAIRING_PROGRESS_INTERVAL_S)
+                elapsed_s += PAIRING_PROGRESS_INTERVAL_S
+                logger.info(f"Still pairing with DUT ({elapsed_s}s elapsed)")
+
+        progress_task = asyncio.create_task(log_progress())
+        try:
+            yield
+        finally:
+            progress_task.cancel()
 
     async def __pair_with_dut(self) -> None:
         if self.config_matter.dut_config.pairing_mode is DutPairingModeEnum.ON_NETWORK:
@@ -121,7 +177,7 @@ class ChipSuite(TestSuite, UserPromptSupport):
         elif self.config_matter.dut_config.pairing_mode is DutPairingModeEnum.BLE_WIFI:
             pair_result = await self.__pair_wifi_dut_wifi_modes("ble")
         elif self.config_matter.dut_config.pairing_mode is DutPairingModeEnum.NFC_WIFI:
-            pair_result = await self.__pair_wifi_dut_wifi_modes("nfc")
+            pair_result = await self.__pair_with_dut_nfc_wifi()
         elif (
             self.config_matter.dut_config.pairing_mode is DutPairingModeEnum.BLE_THREAD
         ):
@@ -144,12 +200,16 @@ class ChipSuite(TestSuite, UserPromptSupport):
             raise DUTCommissioningError("Unsupported DUT pairing mode")
 
         if not pair_result:
-            raise DUTCommissioningError("Failed to pair with DUT")
+            message = "Failed to pair with DUT"
+            reason = self.runner.last_pairing_error
+            if isinstance(reason, str) and reason:
+                message += f": {reason}"
+            raise DUTCommissioningError(message)
 
     async def __pair_with_dut_onnetwork(self) -> bool:
         return await self.runner.pairing_on_network(
-            setup_code=self.config_matter.dut_config.setup_code,
-            discriminator=self.config_matter.dut_config.discriminator,
+            setup_code=self.config_matter.dut_config.setup_code or "",
+            discriminator=self.config_matter.dut_config.discriminator or "",
         )
 
     async def __pair_wifi_dut_wifi_modes(self, mode: str) -> bool:
@@ -162,6 +222,23 @@ class ChipSuite(TestSuite, UserPromptSupport):
             password=self.config_matter.network.wifi.password,
             setup_code=self.config_matter.dut_config.setup_code,
             discriminator=self.config_matter.dut_config.discriminator,
+        )
+
+    async def __pair_with_dut_nfc_wifi(self) -> bool:
+        if self.config_matter.network.wifi is None:
+            raise DUTCommissioningError("Tool config is missing wifi config.")
+
+        if (
+            self.config_matter.dut_config.discriminator is not None
+            or self.config_matter.dut_config.setup_code is not None
+        ):
+            logger.warning(
+                "pairing_mode is nfc-wifi: discriminator and setup_code from"
+                " project config are ignored. Onboarding data is read from the NFC tag."
+            )
+        return await self.runner.pairing_nfc_wifi(
+            ssid=self.config_matter.network.wifi.ssid,
+            password=self.config_matter.network.wifi.password,
         )
 
     async def __pair_with_dut_ble_thread(self) -> bool:
@@ -180,8 +257,8 @@ class ChipSuite(TestSuite, UserPromptSupport):
 
         return await self.runner.pairing_ble_thread(
             hex_dataset=hex_dataset,
-            setup_code=self.config_matter.dut_config.setup_code,
-            discriminator=self.config_matter.dut_config.discriminator,
+            setup_code=self.config_matter.dut_config.setup_code or "",
+            discriminator=self.config_matter.dut_config.discriminator or "",
         )
 
     async def __pair_with_dut_nfc_thread(self) -> bool:
@@ -200,8 +277,12 @@ class ChipSuite(TestSuite, UserPromptSupport):
 
         return await self.runner.pairing_nfc_thread(
             hex_dataset=hex_dataset,
-            setup_code=self.config_matter.dut_config.setup_code,
-            discriminator=self.config_matter.dut_config.discriminator,
+            # chip-tool requires setup-pin-code and discriminator as positional
+            # arguments even in NFC mode (the real values are read from the tag).
+            # Fall back to "0" so the parser never sees an empty token, which
+            # would shift subsequent flags (e.g. --trace_file) into the wrong slot.
+            setup_code=str(self.config_matter.dut_config.setup_code or "0"),
+            discriminator=str(self.config_matter.dut_config.discriminator or "0"),
         )
 
     async def __pair_with_dut_thread(self) -> bool:
@@ -224,9 +305,11 @@ class ChipSuite(TestSuite, UserPromptSupport):
             raise DUTCommissioningError("Invalid thread configuration")
 
         # Generate manual pairing code from discriminator and setup code
-        payload = self.runner.chip_server.generate_manual_pairing_code_with_chip_tool(
-            discriminator=self.config_matter.dut_config.discriminator,
-            setup_pin_code=self.config_matter.dut_config.setup_code,
+        payload = await asyncio.to_thread(
+            self.runner.chip_server.generate_manual_pairing_code_with_chip_tool,
+            discriminator=self.config_matter.dut_config.discriminator or "",
+            setup_pin_code=self.config_matter.dut_config.setup_code or "",
+            enable_container_logs=self._container_logs_enabled(),
         )
 
         return await self.runner.pairing_thread(
@@ -262,10 +345,10 @@ class ChipSuite(TestSuite, UserPromptSupport):
                 await self.__prompt_user_to_perform_decommission()
 
         logger.info("Stopping test runner")
-        await self.runner.stop()
+        await self.runner.stop(enable_container_logs=self._container_logs_enabled())
 
         logger.info("Stopping SDK container")
-        self.sdk_container.destroy()
+        self.sdk_container.destroy(enable_container_logs=self._container_logs_enabled())
 
         if self.border_router is not None:
             logger.info("Stopping border router container")
@@ -295,9 +378,10 @@ class ChipSuite(TestSuite, UserPromptSupport):
             "CANCEL": PromptOption.CANCEL,
         }
         prompt = (
-            f"Commissioning failed with error: {error}.\nIf you want to retry, please "
-            "make sure that DUT is ready for commissioning and then select the "
-            "'RETRY' option."
+            f"Commissioning failed with error: {error}.\n"
+            + (f"The Test Harness was {self.__dut_hint}.\n" if self.__dut_hint else "")
+            + "If you want to retry, please make sure that DUT is ready for "
+            "commissioning and then select the 'RETRY' option."
         )
         prompt_request = OptionsSelectPromptRequest(prompt=prompt, options=options)
         prompt_response = await self.send_prompt_request(prompt_request)
@@ -313,8 +397,7 @@ class ChipSuite(TestSuite, UserPromptSupport):
 
             case _:
                 raise ValueError(
-                    f"Received unknown prompt option for \
-                        commissioning step: {prompt_response.response}"
+                    prompt_response.unexpected_response_message("commissioning step")
                 )
 
     async def __prompt_user_to_perform_commission(self) -> None:
@@ -332,9 +415,7 @@ class ChipSuite(TestSuite, UserPromptSupport):
                 Example:
                     <Controller> pairing code <nodeid> <pairing code>
                 """
-        prompt_request = OptionsSelectPromptRequest(
-            prompt=prompt, options=options, timeout=60
-        )
+        prompt_request = OptionsSelectPromptRequest(prompt=prompt, options=options)
         prompt_response = await self.send_prompt_request(prompt_request)
 
         match prompt_response.response:
@@ -347,8 +428,7 @@ class ChipSuite(TestSuite, UserPromptSupport):
 
             case _:
                 raise ValueError(
-                    f"Received unknown prompt option for \
-                        commissioning step: {prompt_response.response}"
+                    prompt_response.unexpected_response_message("commissioning step")
                 )
 
     async def __prompt_user_to_perform_decommission(self) -> None:
@@ -362,9 +442,7 @@ class ChipSuite(TestSuite, UserPromptSupport):
                 Example:
                     <Controller> pairing unpair <nodeid>
                 """
-        prompt_request = OptionsSelectPromptRequest(
-            prompt=prompt, options=options, timeout=60
-        )
+        prompt_request = OptionsSelectPromptRequest(prompt=prompt, options=options)
         prompt_response = await self.send_prompt_request(prompt_request)
 
         match prompt_response.response:

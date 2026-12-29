@@ -14,6 +14,8 @@
 # limitations under the License.
 #
 import json
+import re
+from functools import partial
 from http import HTTPStatus
 from typing import Any
 
@@ -27,10 +29,11 @@ from sqlalchemy.orm import Session
 from app import crud, log_utils, models, schemas
 from app.api import DEFAULT_404_MESSAGE
 from app.crud.crud_test_run_execution import ImportError
-from app.db.session import get_db
+from app.db.session import get_db, iter_with_session
 from app.default_environment_config import default_environment_config
 from app.models.project import Project
 from app.models.test_run_execution import TestRunExecution
+from app.pics.pics_writer import PICSWriter
 from app.schemas.test_run_execution import TestRunExecutionUpdate
 from app.test_engine import TEST_ENGINE_ABORTING_TESTING_MESSAGE
 from app.test_engine.test_runner import AbortError, LoadingError, TestRunner
@@ -42,10 +45,26 @@ from app.utils import (
 )
 from app.version import version_information
 from test_collections.matter.sdk_tests.support.chip.chip_server import ChipServer
+from test_collections.matter.sdk_tests.support.python_testing.runner_options import (
+    describe_invalid_test_parameters,
+    load_runner_options,
+)
+from test_collections.matter.sdk_tests.support.yaml_tests import YAML_PARAMETER_NAMES
 
 router = APIRouter()
 
 DEFAULT_CLI_PROJECT_NAME = "CLI Project Execution"
+
+
+def __safe_filename_component(value: str) -> str:
+    """Sanitize a value for safe use as part of a Content-Disposition filename.
+
+    Keeps only alphanumeric characters, hyphens and underscores, replacing
+    everything else (including quotes and CR/LF) with "_". This avoids
+    header injection / malformed headers when the value originates from
+    user-controlled data (e.g. an execution title set via rename).
+    """
+    return re.sub(r"[^a-zA-Z0-9_-]", "_", value)
 
 
 @router.get("/", response_model=list[schemas.TestRunExecutionWithStats])
@@ -101,6 +120,26 @@ def create_test_run_execution(
         db=db, obj_in=test_run_execution_in, selected_tests=selected_tests
     )
     return test_run_execution
+
+
+def _reject_invalid_test_parameters(config: dict | None) -> None:
+    """Reject a run whose test parameters the SDK test runner would not accept.
+
+    Test parameters are forwarded as `--<name> <value>` to the SDK test runner, which
+    exits on the first unknown one, in the middle of the run. The runner's options
+    are cached when the Python test files are generated, so a mistyped parameter can
+    be reported here, before any run is created. Parameters declared by YAML tests
+    are not reported. If the cache is unavailable nothing is rejected: the check done
+    when the suite starts still applies.
+    """
+    test_parameters = (config or {}).get("test_parameters")
+    if not test_parameters or (runner_options := load_runner_options()) is None:
+        return
+
+    if message := describe_invalid_test_parameters(
+        test_parameters, runner_options, YAML_PARAMETER_NAMES
+    ):
+        raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=message)
 
 
 def _cli_project(
@@ -169,6 +208,10 @@ def create_cli_test_run_execution(
         test_run_execution_in.execution_pics = execution_pics
 
     test_run_execution_in.certification_mode = False
+
+    _reject_invalid_test_parameters(
+        execution_config if execution_config is not None else cli_project.config
+    )
 
     test_run_execution = crud.test_run_execution.create(
         db=db, obj_in=test_run_execution_in, selected_tests=selected_tests
@@ -245,8 +288,9 @@ def get_chip_server_info(
     """
     Retrieve ChipServer node ID information and generate manual pairing code.
 
-    Note: Manual pairing code generation requires the SDK container to be running.
-    If called before the SDK container starts, manual_pairing_code will be None.
+    The node ID is regenerated whenever the chip server starts, so it only matches
+    the one used for the DUT once server_started is True. Manual pairing code
+    generation also requires the SDK container, so it is only attempted then.
 
     Args:
         discriminator: Device discriminator (optional)
@@ -256,13 +300,15 @@ def get_chip_server_info(
         product_id: Product ID (default: 0)
 
     Returns:
-        ChipServerInfo: Contains node_id, node_id_hex, and optional manual_pairing_code.
+        ChipServerInfo: Contains node_id, node_id_hex, server_started, and optional
+        manual_pairing_code.
     """
     chip_server = ChipServer()
     node_id = chip_server.node_id
+    server_started = chip_server.is_started
 
     manual_pairing_code = None
-    if discriminator and setup_pin_code:
+    if server_started and discriminator and setup_pin_code:
         manual_pairing_code = chip_server.generate_manual_pairing_code_with_chip_tool(
             discriminator=discriminator,
             setup_pin_code=setup_pin_code,
@@ -274,6 +320,7 @@ def get_chip_server_info(
     return schemas.ChipServerInfo(
         node_id=node_id,
         node_id_hex=hex(node_id),
+        server_started=server_started,
         manual_pairing_code=manual_pairing_code or None,
     )
 
@@ -310,6 +357,12 @@ def start_test_run_execution(
         raise HTTPException(
             status_code=HTTPStatus.NOT_FOUND, detail="Test Run Execution not found"
         )
+
+    _reject_invalid_test_parameters(
+        test_run_execution.execution_config
+        if test_run_execution.execution_config is not None
+        else test_run_execution.project.config
+    )
 
     test_runner = TestRunner()
 
@@ -478,12 +531,17 @@ def download_log(
             "Content-Disposition": f'attachment; filename="{filename}"'
         }
 
-    log_output = log_utils.convert_execution_log_to_list(
-        log=test_run_execution.log, json_entries=json_entries
-    )
-
     return StreamingResponse(
-        log_utils.async_log_generator(items=log_output),
+        iter_with_session(
+            lambda stream_db: log_utils.chunk_text(
+                log_utils.log_generator(
+                    log_entries=crud.test_run_execution.iter_log_entries(
+                        db=stream_db, run_id=id
+                    ),
+                    json_entries=json_entries,
+                )
+            )
+        ),
         **options,
     )
 
@@ -521,9 +579,10 @@ def download_grouped_log(
         HTTPException: If there's no TestRunExectution with the given ID
 
     Returns:
-        StreamingResponse: .zip file containing: one file with the list of test cases
-        for each state; one file with the logs from the executed test suites; one file
-        per state with the logs from all test cases that finished with that state
+        StreamingResponse: .zip file, streamed as it's built, containing: one file
+        with the list of test cases for each state; one file with the logs from the
+        executed test suites; one file per state with the logs from all test cases
+        that finished with that state
     """
     test_run_execution = crud.test_run_execution.get(db=db, id=id)
     if not test_run_execution:
@@ -531,13 +590,100 @@ def download_grouped_log(
             status_code=HTTPStatus.NOT_FOUND, detail="Test Run Execution not found"
         )
 
-    logs = log_utils.group_test_run_execution_logs(
-        test_run_execution=test_run_execution
-    )
-
-    zip_file = log_utils.create_grouped_log_zip_file(grouped_logs=logs)
+    plan = log_utils.plan_grouped_log(db=db, test_run_execution=test_run_execution)
 
     file_name = f"{test_run_execution.id}-{test_run_execution.title}.zip"
+    options: dict = {
+        "media_type": "application/zip",
+        "headers": {"Content-Disposition": f'attachment; filename="{file_name}"'},
+    }
+
+    return StreamingResponse(
+        iter_with_session(
+            lambda stream_db: log_utils.stream_zip(
+                partial(
+                    log_utils.write_grouped_log_entries,
+                    db=stream_db,
+                    run_id=id,
+                    plan=plan,
+                )
+            )
+        ),
+        **options,
+    )
+
+
+@router.get(
+    "/{id}/pics_export",
+    response_class=StreamingResponse,
+    responses={
+        "200": {
+            "description": "Successful Response",
+            "content": {
+                "application/zip": {"schema": {"type": "string", "format": "binary"}}
+            },
+            "headers": {
+                "Content-Disposition": {
+                    "description": "Suggests a filename for the downloaded ZIP file",
+                    "schema": {"type": "string"},
+                    "example": 'attachment; filename="archive.zip"',
+                }
+            },
+        },
+        "404": {
+            "description": ("Test Run Execution not found, or no PICS were used by it"),
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "properties": {"detail": {"type": "string"}},
+                    }
+                }
+            },
+        },
+    },
+)
+def pics_export(
+    *,
+    db: Session = Depends(get_db),
+    id: int,
+) -> StreamingResponse:
+    """Export the PICS actually used by a test run execution.
+
+    Returns the PICS that were in effect when the execution ran (the
+    execution's own execution_pics override when set, otherwise the
+    project's PICS at the time of the request), as a zip archive containing
+    one PICS XML file per cluster. The XML format matches what is already
+    accepted by the PUT /projects/{id}/upload_pics endpoint, so the exported
+    files can be re-imported as-is.
+
+    Args:
+        id (int): ID of the TestRunExecution the PICS export is requested for
+
+    Raises:
+        HTTPException: If there's no TestRunExecution with the given ID, or
+            if no PICS were used by the execution
+
+    Returns:
+        StreamingResponse: .zip file containing one PICS XML file per cluster
+    """
+    test_run_execution = crud.test_run_execution.get(db=db, id=id)
+    if not test_run_execution:
+        raise HTTPException(
+            status_code=HTTPStatus.NOT_FOUND, detail="Test Run Execution not found"
+        )
+
+    effective_pics = test_run_execution.effective_pics
+    if not effective_pics.clusters:
+        raise HTTPException(
+            status_code=HTTPStatus.NOT_FOUND,
+            detail="No PICS were used by this test run execution",
+        )
+
+    zip_file = PICSWriter.write_zip(pics=effective_pics)
+
+    safe_title = __safe_filename_component(test_run_execution.title)
+    file_name = f"{test_run_execution.id}-{safe_title}-pics.zip"
     options: dict = {
         "media_type": "application/zip",
         "headers": {"Content-Disposition": f'attachment; filename="{file_name}"'},

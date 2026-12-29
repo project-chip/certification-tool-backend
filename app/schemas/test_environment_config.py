@@ -48,11 +48,28 @@ class TestEnvironmentConfigError(Exception):
     """
 
 
+class THConfig(BaseModel):
+    """Test-Harness-specific settings, independent of any particular DUT/program."""
+
+    prompt_timeout_seconds: int = 60
+    # None means "not set at project level", deferring to the
+    # ENABLE_REALTIME_PYTHON_TEST_LOGS environment variable.
+    enable_realtime_python_test_logs: Optional[bool] = None
+    # None means "not set at project level", deferring to the
+    # ENABLE_CONTAINER_LOGS environment variable.
+    enable_container_logs: Optional[bool] = None
+    # Host folder with helper app binaries (e.g. chip-ota-provider-app), mounted
+    # read-only into the SDK container. None means "not set at project level",
+    # deferring to the SDK_CONTAINER_APPS_DIR environment variable.
+    sdk_container_apps_dir: Optional[str] = None
+
+
 class TestEnvironmentConfig(BaseModel):
     __test__ = False  # Needed to indicate to PyTest that this is not a "test"
 
     # TODO(#490): Need to be refactored to support real PIXIT format
     test_parameters: Optional[dict[str, Any]]
+    th_config: Optional[THConfig] = None
 
     def __init__(self, **kwargs: Any):
         try:
@@ -66,3 +83,22 @@ class TestEnvironmentConfig(BaseModel):
 
     def validate_model(self, dict_model: dict) -> None:
         raise NotImplementedError  # Must be overridden by subclass
+
+
+def get_th_config_value(config: Optional[dict], key: str) -> Any:
+    """Extract a value from a project's th_config, given the raw `.config` dict.
+
+    Tolerates `th_config` being either a plain dict (the normal production
+    shape, since `.config` is always the raw project/execution config dict) or
+    a THConfig/pydantic object — some test doubles fake `.config` via
+    `SomeModel.__dict__`, which does not recursively convert nested pydantic
+    models to dicts, so `th_config` can show up as a THConfig instance there.
+    """
+    if not config:
+        return None
+    th_config = config.get("th_config") if isinstance(config, dict) else None
+    if th_config is None:
+        return None
+    if isinstance(th_config, dict):
+        return th_config.get(key)
+    return getattr(th_config, key, None)

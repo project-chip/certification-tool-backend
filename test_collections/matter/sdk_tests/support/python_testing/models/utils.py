@@ -16,15 +16,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Generator, cast
+from typing import Generator, Iterable, cast
 
 import loguru
 
-from app.constants.shared_constants import DutPairingModeEnum
+from app.constants.shared_constants import NFC_PAIRING_MODES, DutPairingModeEnum
+from app.core.config import settings
 from app.schemas.test_environment_config import ThreadAutoConfig
 from app.test_engine.logger import PYTHON_TEST_LEVEL
+from app.test_engine.logger import test_engine_logger as logger
 from app.user_prompt_support import UserPromptSupport
 from test_collections.matter.sdk_tests.support.otbr_manager.otbr_manager import (
     ThreadBorderRouter,
@@ -34,7 +39,7 @@ from test_collections.matter.test_environment_config import (
     ThreadExternalConfig,
 )
 
-from ...sdk_container import SDKContainer
+from ...sdk_container import DOCKER_PAA_CERTS_PATH, SDKContainer
 from ...utils import (
     ADMIN_STORAGE_FILE_CONTAINER_DEFAULT_PATH,
     ADMIN_STORAGE_FILE_DEFAULT_NAME,
@@ -42,6 +47,12 @@ from ...utils import (
     ADMIN_STORAGE_FILE_HOST_PATH,
     PromptOption,
     prompt_reuse_commissioning,
+)
+from ...yaml_tests import YAML_PARAMETER_NAMES
+from ..runner_options import (
+    describe_invalid_test_parameters,
+    parse_runner_options,
+    yaml_only_parameters,
 )
 
 # Command line params
@@ -52,23 +63,36 @@ EXECUTABLE = "python3"
 TEST_OUTPUT_FILE_PATH = "sdk_checkout/python_testing/test_output.txt"
 
 TEST_PARAMETER_STORAGE_PATH_KEY = "storage-path"
-
-NFC_PAIRING_MODES = {
-    DutPairingModeEnum.NFC_WIFI.value,
-    DutPairingModeEnum.NFC_THREAD.value,
-}
+TEST_PARAMETER_PAA_TRUST_STORE_PATH_KEY = "paa-trust-store-path"
 
 # Typed SDK argument flags that accept NAME:VALUE pairs and require special
 # handling to survive the container shell without mangling.
 _SPLIT_ARGS = {"json-arg", "string-arg", "int-arg", "float-arg", "bool-arg", "hex-arg"}
+
+# Native SDK log line: "\x1b[0;32m[1794955401.307] [35:44] [EM] <message>\x1b[0m"
+_NATIVE_LOG_LINE = re.compile(
+    r"^\x1b\[(?P<color>[0-9;]+)m\[(?P<seconds>\d+)\.(?P<millis>\d{3})\] "
+    r"\[\d+:\d+\] \[[^\]]*\] (?P<message>.*?)(?:\x1b\[0m)?$"
+)
+# Python log level of each native SDK log color, as mapped by the SDK's
+# redirect of native logs to Python logging
+_NATIVE_LOG_LEVELS = {"1;31": "ERROR", "0;32": "INFO", "0;34": "DEBUG"}
 
 # Characters that trigger shell brace expansion or word splitting.
 _SHELL_SPECIAL = set("{[}\"'")
 
 
 async def generate_command_arguments(
-    config: TestEnvironmentConfigMatter, omit_commissioning_method: bool = False
+    config: TestEnvironmentConfigMatter,
+    omit_commissioning_method: bool = False,
+    runner_options: set[str] | None = None,
 ) -> list:
+    """Command line arguments for the SDK Python test runner.
+
+    `runner_options` are the options the runner accepts, as returned by
+    `validate_test_parameters`. With them, test parameters used only by YAML tests
+    are left out; without them, every test parameter is passed.
+    """
     dut_config = config.dut_config
     test_parameters = config.test_parameters
 
@@ -83,6 +107,15 @@ async def generate_command_arguments(
     # Increase log level by adding trace log
     if dut_config.trace_log:
         arguments.append("--trace-to json:log")
+
+    # Use the PAA certs mounted in the SDK container, as chip-tool does. Without
+    # this the SDK falls back to the development PAAs only, so DUTs with a
+    # production DAC fail attestation. An explicit test parameter takes precedence.
+    paa_path = (test_parameters or {}).get(TEST_PARAMETER_PAA_TRUST_STORE_PATH_KEY)
+    if dut_config.chip_use_paa_certs and not paa_path:
+        arguments.append(
+            f"--{TEST_PARAMETER_PAA_TRUST_STORE_PATH_KEY} {DOCKER_PAA_CERTS_PATH}"
+        )
 
     if dut_config.enhanced_setup_flow:
         arguments.append("--require-tc-acknowledgements 1")
@@ -122,11 +155,27 @@ async def generate_command_arguments(
     # since it is provided directly by the NFC tag.
     # Also, if manual-code or qr-code and also discriminator and passcode are provided,
     # the test will think that we're trying to commission 2 DUTs and it will fail
-    if (
-        pairing_mode not in NFC_PAIRING_MODES
-        and ("manual-code" not in test_parameters.keys() if test_parameters else True)
-        and ("qr-code" not in test_parameters.keys() if test_parameters else True)
-    ):
+    if pairing_mode in NFC_PAIRING_MODES:
+        if dut_config.discriminator is not None or dut_config.setup_code is not None:
+            logger.warning(
+                f"pairing_mode is {pairing_mode}: discriminator and setup_code from"
+                " project config are ignored. Onboarding data is read from the NFC tag."
+            )
+        # Ensure NFC_Reader_index is always passed to the SDK runner.
+        # If not already present in int-arg, prepend NFC_Reader_index:0 so it
+        # goes through the existing _SPLIT_ARGS loop as a single --int-arg block.
+        int_arg = (test_parameters.get("int-arg") or "") if test_parameters else ""
+        if "NFC_Reader_index" not in int_arg:
+            # Use a local copy to avoid side effects on the config object
+            test_parameters = test_parameters.copy() if test_parameters else {}
+            test_parameters["int-arg"] = (
+                f"NFC_Reader_index:0 {int_arg}".strip()
+                if int_arg
+                else "NFC_Reader_index:0"
+            )
+    elif (
+        "manual-code" not in test_parameters.keys() if test_parameters else True
+    ) and ("qr-code" not in test_parameters.keys() if test_parameters else True):
         # Retrieve arguments from dut_config
         arguments.append(f"--discriminator {dut_config.discriminator}")
         arguments.append(f"--passcode {dut_config.setup_code}")
@@ -143,7 +192,23 @@ async def generate_command_arguments(
     # Other typed args (int-arg, string-arg, etc.) use plain NAME:VALUE pairs
     # with no spaces, so splitting on spaces is safe for them.
     if test_parameters:
+        skipped = (
+            yaml_only_parameters(test_parameters, runner_options, YAML_PARAMETER_NAMES)
+            if runner_options is not None
+            else set()
+        )
+        if skipped:
+            logger.info(
+                "Test parameters used only by YAML tests, not passed to the SDK Python"
+                f" test runner: {', '.join(sorted(skipped))}"
+            )
         for name, value in test_parameters.items():
+            if name in skipped:
+                continue
+            # An empty PAA path would emit a flag with no value; it is either
+            # replaced by the default above or omitted.
+            if name == TEST_PARAMETER_PAA_TRUST_STORE_PATH_KEY and not paa_path:
+                continue
             if isinstance(value, (dict, list)):
                 arg_value = json.dumps(value, separators=(",", ":"))
             elif value is not None:
@@ -165,16 +230,103 @@ async def generate_command_arguments(
     return arguments
 
 
-def handle_logs(log_generator: Generator, logger: loguru.Logger) -> None:
+def format_native_log_line(line: str) -> str:
+    """Formats a native SDK log line as the SDK's Python log lines are formatted,
+    "[MatterTest] MM-DD HH:MM:SS.mmm LEVEL <message>". Other lines are returned
+    unchanged.
+    """
+    match = _NATIVE_LOG_LINE.match(line)
+    if not match or match["color"] not in _NATIVE_LOG_LEVELS:
+        return line
+    timestamp = datetime.fromtimestamp(int(match["seconds"]), tz=timezone.utc)
+    return (
+        f"[MatterTest] {timestamp:%m-%d %H:%M:%S}.{match['millis']}"
+        f" {_NATIVE_LOG_LEVELS[match['color']]} {match['message']}"
+    )
+
+
+def handle_logs(log_generator: Iterable[bytes], logger: loguru.Logger) -> None:
     for chunk in log_generator:
         decoded_log = chunk.decode().strip()
         log_lines = decoded_log.splitlines()
         for line in log_lines:
-            logger.log(PYTHON_TEST_LEVEL, line)
+            logger.log(PYTHON_TEST_LEVEL, format_native_log_line(line))
 
 
 class DUTCommissioningError(Exception):
     pass
+
+
+class InvalidTestParametersError(Exception):
+    """Raised when test_parameters contain options the SDK test runner rejects."""
+
+
+def read_runner_options(sdk_container: SDKContainer) -> set[str] | None:
+    """Options the SDK test runner accepts, read from its --help (no side effects).
+
+    Blocking: it runs a command in the SDK container. Returns None if they cannot be
+    determined.
+    """
+    exec_result = sdk_container.send_command(
+        "--help", prefix=f"{EXECUTABLE} {RUNNER_CLASS_PATH}"
+    )
+    output = exec_result.output
+    help_text = (
+        output.decode(errors="replace") if isinstance(output, bytes) else str(output)
+    )
+    runner_options = parse_runner_options(help_text)
+    if exec_result.exit_code != 0 or not runner_options:
+        logger.warning(
+            "Could not read the SDK test runner options"
+            f" (exit code: {exec_result.exit_code})"
+        )
+        return None
+    return runner_options
+
+
+async def validate_test_parameters(
+    sdk_container: SDKContainer, test_parameters: dict | None
+) -> set[str] | None:
+    """Fail fast if test_parameters contain options the SDK test runner rejects.
+
+    This is the safety net behind the check done when a test run is created through
+    the API (which uses the options cached at test generation time): it asks the
+    runner in the container directly, before any DUT interaction, so a typo such as
+    `--prompt_timeout` ends the run immediately with a clear message.
+
+    If the runner's options cannot be determined, validation is skipped: the runner
+    itself still rejects bad arguments, this check only makes that failure earlier.
+
+    Returns:
+        The runner's options, to pass to `generate_command_arguments`. None if there
+        are no test parameters or the options cannot be determined.
+
+    Raises:
+        InvalidTestParametersError: if one or more test parameters are unknown.
+    """
+    if not test_parameters:
+        return None
+
+    try:
+        runner_options = await asyncio.to_thread(read_runner_options, sdk_container)
+    except Exception as error:
+        # The probe is optional: it must never be what fails the suite setup.
+        logger.warning(
+            "Could not read the SDK test runner options, skipping test parameter"
+            f" validation: {error}"
+        )
+        return None
+
+    if runner_options is None:
+        # read_runner_options already logged why the options are unavailable.
+        return None
+
+    message = describe_invalid_test_parameters(
+        test_parameters, runner_options, YAML_PARAMETER_NAMES
+    )
+    if message:
+        raise InvalidTestParametersError(message)
+    return runner_options
 
 
 def __retrieve_storage_path(config: TestEnvironmentConfigMatter) -> Path:
@@ -191,6 +343,18 @@ def __retrieve_storage_path(config: TestEnvironmentConfigMatter) -> Path:
     return storage_path
 
 
+def _container_logs_enabled(config: TestEnvironmentConfigMatter) -> bool:
+    """Whether container-operation logging is enabled.
+
+    The project's th_config.enable_container_logs, when explicitly set,
+    overrides the instance-wide ENABLE_CONTAINER_LOGS env var.
+    """
+    override = config.th_config.enable_container_logs if config.th_config else None
+    if override is not None:
+        return bool(override)
+    return settings.ENABLE_CONTAINER_LOGS
+
+
 def __copy_admin_storage_file(
     config: TestEnvironmentConfigMatter,
     logger: loguru.Logger,
@@ -204,6 +368,7 @@ def __copy_admin_storage_file(
         container_file_path=Path(storage_path),
         destination_path=ADMIN_STORAGE_FILE_HOST_PATH,
         destination_file_name=ADMIN_STORAGE_FILE_DEFAULT_NAME,
+        enable_container_logs=_container_logs_enabled(config),
     )
 
 
@@ -236,6 +401,8 @@ def log_test_output_file(logger: loguru.Logger) -> None:
             with open(file_output_path, "r", encoding="utf-8", errors="replace") as f:
                 content = f.read()
                 if content.strip():  # Only log if there's actual content
+                    lines = content.split("\n")
+                    content = "\n".join(format_native_log_line(line) for line in lines)
                     logger.log(PYTHON_TEST_LEVEL, content)
         else:
             logger.debug(f"test_output.txt not found at {file_output_path}")
@@ -246,38 +413,53 @@ def log_test_output_file(logger: loguru.Logger) -> None:
 async def commission_device(
     config: TestEnvironmentConfigMatter,
     logger: loguru.Logger,
+    runner_options: set[str] | None = None,
 ) -> None:
     sdk_container = SDKContainer(logger)
 
     command = [f"{RUNNER_CLASS_PATH} --commission"]
-    command_arguments = await generate_command_arguments(config)
+    command_arguments = await generate_command_arguments(
+        config, runner_options=runner_options
+    )
     command.extend(command_arguments)
 
-    exec_result = sdk_container.send_command(
+    # Every call below is a blocking Docker API call or local file I/O
+    # (send_command/exec_exit_code hit the Docker daemon; handle_logs blocks
+    # for the full commissioning conversation with the DUT, reading a live
+    # Docker exec socket). Offload each to a thread so a long commissioning
+    # exchange doesn't freeze the whole backend's event loop (issue: a ~14s
+    # full-process freeze was observed with these calls made directly).
+    exec_result = await asyncio.to_thread(
+        sdk_container.send_command,
         command,
         prefix=EXECUTABLE,
         is_stream=True,
         is_socket=False,
+        enable_container_logs=_container_logs_enabled(config),
     )
 
-    handle_logs(cast(Generator, exec_result.output), logger)
+    await asyncio.to_thread(handle_logs, cast(Generator, exec_result.output), logger)
 
-    exit_code = sdk_container.exec_exit_code(exec_result.exec_id)
+    exit_code = await asyncio.to_thread(
+        sdk_container.exec_exit_code, exec_result.exec_id
+    )
+
+    # Print all content from test_output.txt file after commissioning. This is
+    # done before checking the exit code, since the reason for a commissioning
+    # failure is only present in this file.
+    logger.info("---- Start of commissioning test output ----")
+    await asyncio.to_thread(log_test_output_file, logger)
+    logger.info("---- End of commissioning test output ----")
 
     if exit_code:
         raise DUTCommissioningError("Failed to commission DUT")
-
-    # Print all content from test_output.txt file after commissioning
-    logger.info("---- Start of commissioning test output ----")
-    log_test_output_file(logger)
-    logger.info("---- End of commissioning test output ----")
 
     # Copy admin_storage.json file from container, in case the user wants to
     # reuse this information in the next execution. This duplicates the capture
     # PythonTestSuite.cleanup() does unconditionally at the end of the suite run,
     # but is kept intentionally: if the container is torn down abnormally before
     # cleanup() runs, this is the only snapshot that survives.
-    __copy_admin_storage_file(config, logger)
+    await asyncio.to_thread(__copy_admin_storage_file, config, logger)
 
 
 async def __thread_dataset_hex(
@@ -324,6 +506,7 @@ async def should_perform_new_commissioning(
             sdk_container.copy_file_to_container(
                 host_file_path=ADMIN_STORAGE_FILE_HOST,
                 destination_container_path=storage_path,
+                enable_container_logs=_container_logs_enabled(config),
             )
             return False
 

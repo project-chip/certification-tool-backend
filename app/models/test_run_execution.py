@@ -18,14 +18,14 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import JSON, Enum, ForeignKey, func, select
 from sqlalchemy.ext.hybrid import hybrid_property
-from sqlalchemy.ext.mutable import MutableList
 from sqlalchemy.ext.orderinglist import ordering_list
-from sqlalchemy.orm import Mapped, deferred, mapped_column, relationship, with_parent
+from sqlalchemy.orm import Mapped, mapped_column, relationship, with_parent
 
 from app.db.base_class import Base
-from app.db.pydantic_data_type import PydanticListType
+from app.schemas.pics import PICS
 
 from . import TestStateEnum
+from .test_run_log_entry import TestRunLogEntry
 from .test_suite_execution import TestSuiteExecution
 
 if TYPE_CHECKING:
@@ -35,9 +35,6 @@ if TYPE_CHECKING:
 
 
 class TestRunExecution(Base):
-    # Import pydantic schema here to avoid circular import issues
-    from app.schemas.test_run_log_entry import TestRunLogEntry
-
     __test__ = False  # Needed to indicate to PyTest that this is not a "test"
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
@@ -70,12 +67,16 @@ class TestRunExecution(Base):
     test_run_config: Mapped["TestRunConfig"] = relationship(
         "TestRunConfig", back_populates="test_run_executions"
     )
-    log: Mapped[list[TestRunLogEntry]] = deferred(
-        mapped_column(
-            MutableList.as_mutable(PydanticListType(TestRunLogEntry)),
-            default=[],
-            nullable=False,
-        )
+    log: Mapped[list["TestRunLogEntry"]] = relationship(
+        TestRunLogEntry,
+        back_populates="test_run_execution",
+        order_by="TestRunLogEntry.seq",
+        collection_class=ordering_list("seq"),
+        cascade="all, delete-orphan",
+        # A run can have hundreds of thousands of entries; let the foreign
+        # key's ON DELETE CASCADE remove them in one statement instead of
+        # loading the whole collection to issue a DELETE per row.
+        passive_deletes=True,
     )
 
     test_suite_executions: Mapped[list["TestSuiteExecution"]] = relationship(
@@ -99,6 +100,24 @@ class TestRunExecution(Base):
 
     def append_to_log(self, log_record: "TestRunLogEntry") -> None:
         self.log.append(log_record)
+
+    @property
+    def effective_pics(self) -> PICS:
+        """PICS that were actually in effect for this execution.
+
+        execution_pics is snapshotted from the project's PICS at creation
+        time (see CRUDTestRunExecution.create), unless a temporary
+        per-execution override was explicitly provided instead. Either way,
+        this reflects what was configured when the run was created, not
+        whatever the project's PICS happen to be now.
+
+        The fallback to project.pics below only applies to executions
+        created before this snapshotting was introduced (execution_pics
+        left as None).
+        """
+        if self.execution_pics is not None:
+            return PICS.parse_obj(self.execution_pics)
+        return self.project.pics
 
     def test_suite_execution_by_public_id(
         self, public_id: str
