@@ -31,7 +31,6 @@ from sqlalchemy.orm import Session
 
 from app import crud, schemas
 from app.api.api_v1.endpoints.test_run_executions import (
-    DEFAULT_CLI_PROJECT_NAME,
     _reject_invalid_test_parameters,
 )
 from app.core.config import settings
@@ -541,7 +540,7 @@ def test_create_cli_test_run_execution_existing_project(
     # Mock existing project
     mock_project = Project(
         id=1,
-        name=DEFAULT_CLI_PROJECT_NAME,
+        name="Test Project",
         config={},
     )
     mock_db.query.return_value.filter.return_value.first.return_value = mock_project
@@ -1570,51 +1569,24 @@ def test_create_cli_test_run_execution_with_invalid_project_id_in_execution(
     assert "Project with ID 999 not found" in data["detail"]
 
 
-def test_create_cli_test_run_execution_without_project_id_in_execution_uses_default(
+def test_create_cli_test_run_execution_without_project_id_is_rejected(
     mock_db, test_run_execution_create, test_selection, default_config
 ):
-    """Test creating a CLI test run execution without project_id in
-    test_run_execution_in uses default CLI project"""
-    # Ensure project_id is None in test_run_execution_create
+    """A CLI test run execution must name a project: there is no default project, so
+    a missing project_id is rejected with 422 before anything is created."""
     test_run_execution_create.project_id = None
 
-    # Mock default CLI project
-    mock_cli_project = Project(
-        id=1,
-        name=DEFAULT_CLI_PROJECT_NAME,
-        config={},
-    )
-
-    mock_test_run = TestRunExecution(
-        id=1,
-        title=test_run_execution_create.title,
-        description=test_run_execution_create.description,
-        project_id=1,
-        operator_id=1,
-        certification_mode=False,
-        state=TestStateEnum.PENDING,
-        started_at=None,
-        completed_at=None,
-        imported_at=None,
-        archived_at=None,
-    )
-
-    # Comprehensive mocking for all possible paths in the CLI project flow
     with patch(
         "app.api.api_v1.endpoints.test_run_executions.get_db", return_value=mock_db
     ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.get_by_name",
-        return_value=mock_cli_project,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.update",
-        return_value=mock_cli_project,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.create",
-        return_value=mock_cli_project,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.test_run_execution.create",
-        return_value=mock_test_run,
-    ):
+        "app.api.api_v1.endpoints.test_run_executions.crud.project.get"
+    ) as mock_project_get, patch(
+        "app.api.api_v1.endpoints.test_run_executions.crud.project.get_by_name"
+    ) as mock_project_get_by_name, patch(
+        "app.api.api_v1.endpoints.test_run_executions.crud.project.create"
+    ) as mock_project_create, patch(
+        "app.api.api_v1.endpoints.test_run_executions.crud.test_run_execution.create"
+    ) as mock_execution_create:
         response = client.post(
             f"{settings.API_V1_STR}/test_run_executions/cli",
             json={
@@ -1625,126 +1597,12 @@ def test_create_cli_test_run_execution_without_project_id_in_execution_uses_defa
             },
         )
 
-    assert response.status_code == 200
-    data = response.json()
-    assert data["title"] == test_run_execution_create.title
-    assert data["project_id"] == 1  # Default CLI project ID
-
-
-def test_create_cli_test_run_execution_creates_default_project_when_missing(
-    mock_db, test_run_execution_create, test_selection, default_config
-):
-    """Test creating a CLI test run execution creates default CLI project if it doesn't
-    exist"""
-    # Ensure project_id is None in test_run_execution_create
-    test_run_execution_create.project_id = None
-
-    mock_new_project = Project(
-        id=1,
-        name=DEFAULT_CLI_PROJECT_NAME,
-        config=default_config,
-    )
-
-    mock_test_run = TestRunExecution(
-        id=1,
-        title=test_run_execution_create.title,
-        description=test_run_execution_create.description,
-        project_id=1,
-        operator_id=1,
-        certification_mode=False,
-        state=TestStateEnum.PENDING,
-    )
-
-    with patch(
-        "app.api.api_v1.endpoints.test_run_executions.get_db", return_value=mock_db
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.get_by_name",
-        return_value=None,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.create",
-        return_value=mock_new_project,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.update",
-        return_value=mock_new_project,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.test_run_execution.create",
-        return_value=mock_test_run,
-    ):
-        response = client.post(
-            f"{settings.API_V1_STR}/test_run_executions/cli",
-            json={
-                "test_run_execution_in": test_run_execution_create.dict(),
-                "selected_tests": test_selection,
-                "config": default_config,
-                "pics": {},
-            },
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["title"] == test_run_execution_create.title
-    assert data["project_id"] == 1
-
-
-def test_create_cli_test_run_execution_with_none_project_id_uses_default(
-    mock_db, test_run_execution_create, test_selection, default_config
-):
-    """Test creating a CLI test run execution with project_id=None uses the default
-    CLI project."""
-    # Set project_id to None to test the default project logic
-    test_run_execution_create.project_id = None
-
-    # Mock default CLI project
-    mock_cli_project = Project(
-        id=1,
-        name=DEFAULT_CLI_PROJECT_NAME,
-        config={},
-    )
-
-    mock_test_run = TestRunExecution(
-        id=1,
-        title=test_run_execution_create.title,
-        description=test_run_execution_create.description,
-        project_id=1,
-        operator_id=1,
-        certification_mode=False,
-        state=TestStateEnum.PENDING,
-        started_at=None,
-        completed_at=None,
-        imported_at=None,
-        archived_at=None,
-    )
-
-    # Comprehensive mocking for all possible paths in the CLI project flow
-    with patch(
-        "app.api.api_v1.endpoints.test_run_executions.get_db", return_value=mock_db
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.get_by_name",
-        return_value=mock_cli_project,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.update",
-        return_value=mock_cli_project,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.project.create",
-        return_value=mock_cli_project,
-    ), patch(
-        "app.api.api_v1.endpoints.test_run_executions.crud.test_run_execution.create",
-        return_value=mock_test_run,
-    ):
-        response = client.post(
-            f"{settings.API_V1_STR}/test_run_executions/cli",
-            json={
-                "test_run_execution_in": test_run_execution_create.dict(),
-                "selected_tests": test_selection,
-                "config": default_config,
-                "pics": {},
-            },
-        )
-
-    assert response.status_code == 200
-    data = response.json()
-    assert data["title"] == test_run_execution_create.title
-    assert data["project_id"] == 1  # Default CLI project ID
+    assert response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY
+    assert "project ID is required" in response.json()["detail"]
+    mock_project_get.assert_not_called()
+    mock_project_get_by_name.assert_not_called()
+    mock_project_create.assert_not_called()
+    mock_execution_create.assert_not_called()
 
 
 def test_create_cli_test_run_execution_does_not_update_existing_project_config(

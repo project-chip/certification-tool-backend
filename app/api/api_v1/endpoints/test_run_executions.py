@@ -31,7 +31,6 @@ from app.api import DEFAULT_404_MESSAGE
 from app.crud.crud_project import validate_config
 from app.crud.crud_test_run_execution import ImportError
 from app.db.session import get_db, iter_with_session
-from app.default_environment_config import default_environment_config
 from app.models.project import Project
 from app.models.test_run_execution import TestRunExecution
 from app.pics.pics_writer import PICSWriter
@@ -54,8 +53,6 @@ from test_collections.matter.sdk_tests.support.python_testing.runner_options imp
 from test_collections.matter.sdk_tests.support.yaml_tests import YAML_PARAMETER_NAMES
 
 router = APIRouter()
-
-DEFAULT_CLI_PROJECT_NAME = "CLI Project Execution"
 
 
 def __safe_filename_component(value: str) -> str:
@@ -148,29 +145,23 @@ def _cli_project(
     db: Session,
     project_id: int | None,
 ) -> Project:
-    """Retrieve or create the default CLI project."""
+    """Retrieve the project a CLI test run execution belongs to.
 
-    # If project_id not is provided, try to retrieve the Default CLI project
+    Every CLI run must name an existing project; there is no default project.
+    """
+
     if project_id is None:
-        # If the default CLI project does not exist, create it
-        if not (
-            cli_project := crud.project.get_by_name(
-                db=db, name=DEFAULT_CLI_PROJECT_NAME
-            )
-        ):
-            project_create = schemas.ProjectCreate(
-                name=DEFAULT_CLI_PROJECT_NAME,
-                config=default_environment_config.__dict__,
-                pics=schemas.PICS(clusters={}),
-            )
-            return crud.project.create(db=db, obj_in=project_create)
-    else:
-        cli_project = crud.project.get(db=db, id=project_id)
-        if not cli_project:
-            raise HTTPException(
-                status_code=HTTPStatus.NOT_FOUND,
-                detail=f"Project with ID {project_id} not found.",
-            )
+        raise HTTPException(
+            status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+            detail="A project ID is required to create a CLI test run execution.",
+        )
+
+    cli_project = crud.project.get(db=db, id=project_id)
+    if not cli_project:
+        raise HTTPException(
+            status_code=HTTPStatus.NOT_FOUND,
+            detail=f"Project with ID {project_id} not found.",
+        )
 
     return cli_project
 
@@ -204,7 +195,7 @@ def create_cli_test_run_execution(
                 status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail=str(e)
             )
 
-    # Retrieve or create the CLI project
+    # Retrieve the (mandatory) project
     cli_project = _cli_project(db, test_run_execution_in.project_id)
     test_run_execution_in.project_id = cli_project.id
 
